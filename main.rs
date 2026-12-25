@@ -75,9 +75,6 @@ unsafe fn entry() {
         reader::Reader::open(&path)
     };
     let Some(mut pdf) = opened else {
-        if !compat {
-            dialog(&["--error","Não foi possível abrir sob demanda. Para PDFs protegidos ou incompatíveis, use --compat (leitura integral)."]);
-        }
         return;
     };
     let total = start(pdf.count);

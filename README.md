@@ -48,14 +48,23 @@ O preenchimento direto em Rust atende retângulos opacos alinhados à grade de p
 
 Por padrão, `./nitropdf arquivo.pdf` consulta o índice no fim do arquivo, percorre a árvore de páginas e carrega os objetos da primeira página. Ao navegar, o leitor libera os objetos da página anterior antes de carregar a próxima. A busca mantém a página exibida e consulta uma página adicional por vez. O título indica o modo ativo.
 
-O uso de memória depende do índice, dos recursos compartilhados e da complexidade da página. Imagens elegíveis a partir de 32 KiB são lidas pelo descritor original. Máscaras, fluxos de objetos compactados e recursos complexos ainda podem exigir memória adicional. Mantenha o arquivo original inalterado durante a leitura.
+O uso de memória depende do índice, dos recursos compartilhados e da complexidade da página. Em PDFs sem criptografia, imagens elegíveis a partir de 32 KiB são lidas pelo descritor original. Máscaras, fluxos de objetos compactados e recursos complexos ainda podem exigir memória adicional. Mantenha o arquivo original inalterado durante a leitura.
 
-Use `./nitropdf --compat arquivo.pdf` para documentos protegidos, índices híbridos ou arquivos que falhem no modo sob demanda. Esse modo lê o arquivo inteiro. Para combinar com zoom, use `./nitropdf --compat -r 384 arquivo.pdf`.
+Use `./nitropdf --compat arquivo.pdf` para índices híbridos ou arquivos que falhem no modo sob demanda. Esse modo lê o arquivo inteiro. Para combinar com zoom, use `./nitropdf --compat -r 384 arquivo.pdf`.
 
-Ao editar um formulário com F2 no modo sob demanda, confirme com `EDITAR` para passar ao modo integral. Isso preserva as outras páginas ao salvar com F3 e pode aumentar o consumo de memória. Reabra a cópia para voltar ao modo sob demanda.
+### PDFs protegidos
+
+Abra o arquivo normalmente. Se necessário, o KDialog solicita a senha. O leitor autentica a senha com o lopdf e decifra os objetos conforme a página é acessada, sem criar uma cópia descriptografada em disco. Imagens protegidas ficam na memória junto com os recursos da página. PDFs protegidos continuam em modo somente leitura.
+
+### Formulários
+
+F2 edita os campos compatíveis da página atual. As alterações permanecem em memória ao navegar. F3 cria uma cópia com nome novo. O leitor copia a origem em blocos de 64 KiB e acrescenta uma revisão com os campos alterados e as referências atualizadas. O arquivo original permanece intacto. Cada cópia ocupa o tamanho do original mais a revisão.
+
+**Privacidade.** O salvamento incremental preserva o conteúdo anterior, inclusive valores antigos dos campos. Não use essa função para remover dados confidenciais ou ocultar informações antes de compartilhar um documento.
 
 ## Implementação
 
+- **incremental.rs** mantém os campos alterados e escreve uma revisão incremental sem carregar o PDF inteiro.
 - **demand.rs** resolve tabelas e fluxos de referências cruzadas, objetos compactados e recursos da página usando leituras posicionais.
 - **engine.rs** interpreta as operações gráficas, desenha caracteres, gerencia imagens e transforma grupos vetoriais de luminosidade ou alfa em máscaras. O tratamento de fontes Type 0 contempla Identity-H com índices de glifos e tabelas de larguras CID. As imagens podem ter máscara de cinza de 8 bits. O motor lê imagens e máscaras Flate simples por linha até a última linha necessária. Máscaras sem compressão usam os dados originais sem cópia. Para máscaras com filtros combinados ou DecodeParms, a decodificação continua integral.
 - **expand.rs** expande Form XObjects com matrizes, caixas de contorno e recursos locais. Impõe limites de profundidade, quantidade de grupos e operações.
