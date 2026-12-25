@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <stdio.h>
+#include <stdlib.h>
+#include <malloc.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <X11/extensions/XShm.h>
+#include <string.h>
+
+int ask(char **args,char *out,int cap){
+ int fd[2],status=0,n=0;
+ if(pipe(fd))return -1;
+ pid_t pid=fork();
+ if(pid==0){
+  close(fd[0]);dup2(fd[1],1);close(fd[1]);
+  execvp("kdialog",args);_exit(127);
+ }
+ close(fd[1]);
+ while(n<cap){
+  int k=read(fd[0],out+n,cap-n);
+  if(k<=0)break;
+  n+=k;
+ }
+ close(fd[0]);
+ if(pid<0||waitpid(pid,&status,0)<0||status||n==cap)return -1;
+ return n;
+}
+static int gray,shm_ok,failed;
+static XShmSegmentInfo seg;
+static XImage *shared;
+static int onerror(Display *display,XErrorEvent *err){failed=1;return 0;}
+
+static Display *d;
+static Window win;
+static GC gc;
+static Atom quit;
+int start(int count){
+ mallopt(M_MMAP_THRESHOLD,256*1024);
+ if(count<1||!(d=XOpenDisplay(NULL)))return 0;
+ gray=getenv("NITRO_GRAY")!=NULL;
+ shm_ok=!getenv("NITRO_NO_SHM") && XShmQueryExtension(d);
+ int s=DefaultScreen(d);
+ if(DefaultDepth(d,s)!=24||DefaultVisual(d,s)->red_mask!=0xff0000)return 0;
+ win=XCreateSimpleWindow(d,DefaultRootWindow(d),0,0,1000,800,0,0,0x20252c);
+ gc=DefaultGC(d,s);
+ XSelectInput(d,win,ExposureMask|KeyPressMask|StructureNotifyMask|ButtonPressMask);
+ quit=XInternAtom(d,"WM_DELETE_WINDOW",False);
+ XSetWMProtocols(d,win,&quit,1);
+ XStoreName(d,win,"NitroPDF Ultra Lite");
+ XClassHint h={"nitropdf","NitroPDF"}; XSetClassHint(d,win,&h);
+ XMapWindow(d,win);
+ XEvent first; XWindowEvent(d,win,ExposureMask,&first);
+ return count;
+}
+// Allocate transient shared images only for full frames. Small strips use XPutImage.
+static void release_frame(void){
+ if(!shared)return;
+ XShmDetach(d,&seg);
+ shared->data=NULL; XDestroyImage(shared);shared=NULL;
+ shmdt(seg.shmaddr);
+}
+static unsigned char *frame(int w,int h,unsigned char *fallback){
+ if(!shm_ok || h<=128)return fallback;
+ shared=XShmCreateImage(d,DefaultVisual(d,DefaultScreen(d)),24,ZPixmap,NULL,&seg,w,h);
+ if(!shared)goto fail;
+ if(shared->bytes_per_line!=4*w)goto fail;
+ seg.shmid=shmget(IPC_PRIVATE,(size_t)w*h*4,0600|IPC_CREAT);
+ if(seg.shmid<0)goto fail;
+ seg.shmaddr=shmat(seg.shmid,NULL,0);
+ if(seg.shmaddr==(void*)-1){shmctl(seg.shmid,IPC_RMID,NULL);goto fail;}
+ shared->data=seg.shmaddr;seg.readOnly=True;
+ XSync(d,False);failed=0;
+ XErrorHandler old=XSetErrorHandler(onerror);
+ int ok=XShmAttach(d,&seg);
+ XSync(d,False);XSetErrorHandler(old);
+ shmctl(seg.shmid,IPC_RMID,NULL);
+ if(ok&&!failed)return (unsigned char*)seg.shmaddr;
+ shmdt(seg.shmaddr);
+fail:
+ if(shared){shared->data=NULL;XDestroyImage(shared);shared=NULL;}
+ shm_ok=0;return fallback;
+}
+int toggle_gray(void){return gray=!gray;}
+unsigned char *pixels(int w,int h,unsigned char *fallback){return frame(w,h,fallback);}
+int grayscale(void){return gray;}
+void show(char *buf,int w,int h,int left,int top,int clear,int shift,const char *title){
+ int rows=shift?abs(shift):h;
+ int offset=shift>0?h-rows:0;
+ if(rows<h)XCopyArea(d,win,win,gc,left,top+(shift>0?rows:0),w,h-rows,left,top+(shift<0?rows:0));
+ if(clear)XClearWindow(d,win);
+ if(shared){
+  XShmPutImage(d,win,gc,shared,0,0,left,top+offset,w,rows,False);
+  release_frame();
+ }else{
+ XImage *im=XCreateImage(d,DefaultVisual(d,DefaultScreen(d)),24,ZPixmap,0,buf,w,rows,32,w*4);
+ if(!im)return;
+ XPutImage(d,win,gc,im,0,0,left,top+offset,w,rows);
+ im->data=NULL;XDestroyImage(im);
+ }
+ if(title)XStoreName(d,win,title);
+ XFlush(d);
+}
+int event(int *w,int *h){
+ XEvent e;
+ for(;;){
+  XNextEvent(d,&e);
+  switch(e.type){
+   case ClientMessage:if(e.xclient.data.l[0]==quit)return 'q';break;
+   case ConfigureNotify:
+    while(XCheckTypedWindowEvent(d,win,ConfigureNotify,&e)){}
+    *w=e.xconfigure.width;*h=e.xconfigure.height;return 1;
+   case GraphicsExpose:if(!e.xgraphicsexpose.count)return 2;break;
+   case Expose:if(!e.xexpose.count)return 2;break;
+   case ButtonPress:return 100000+e.xbutton.button+((e.xbutton.state&ControlMask)?100:0);
+   case KeyPress:return XLookupKeysym(&e.xkey,(e.xkey.state&ShiftMask)?1:0);
+  }
+ }
+}
+void finish(void){
+ release_frame();
+XCloseDisplay(d);
+}
+static FT_Library ft;
+FT_Face newface(const unsigned char *p,long len){
+ FT_Face f=NULL;
+ if(!ft && FT_Init_FreeType(&ft))return NULL;
+ if(FT_New_Memory_Face(ft,p,len,0,&f))return NULL;
+ return f;
+}
+int glyph(FT_Face f,int code,const char *name,int size,int *metrics,unsigned char **data){
+ if(!f||FT_Set_Char_Size(f,0,size,72,72))return 0;
+ unsigned idx=code<0?(unsigned)(-1-code):name?FT_Get_Name_Index(f,(char*)name):0;
+ if(code>=0&&!idx)idx=FT_Get_Char_Index(f,code);
+ if(code>=0&&!idx&&f->num_charmaps){
+  FT_CharMap m=f->charmap;
+  for(int i=0;i<f->num_charmaps&&!idx;i++){
+   FT_Set_Charmap(f,f->charmaps[i]);idx=FT_Get_Char_Index(f,code);
+  }
+  if(m)FT_Set_Charmap(f,m);
+ }
+ if(FT_Load_Glyph(f,idx,FT_LOAD_RENDER|FT_LOAD_NO_HINTING|FT_LOAD_NO_BITMAP))return 0;
+ FT_GlyphSlot g=f->glyph;
+ if(g->bitmap.pixel_mode!=FT_PIXEL_MODE_GRAY||g->bitmap.pitch<0)return 0;
+ metrics[0]=g->bitmap_left;metrics[1]=g->bitmap_top;metrics[2]=g->bitmap.width;
+ metrics[3]=g->bitmap.rows;metrics[4]=g->bitmap.pitch;metrics[5]=g->advance.x;
+ *data=g->bitmap.buffer;return 1;
+}
+
+// Consume only an adjacent identical event. Leave unrelated input in order.
+#include <poll.h>
+int repeat_input(int key,int timeout){
+ if(!XPending(d)){
+  struct pollfd fd={ConnectionNumber(d),POLLIN,0};
+  if(poll(&fd,1,timeout)<=0 || !XPending(d))return 0;
+ }
+ XEvent e;XPeekEvent(d,&e);
+ int code=-1;
+ if(e.type==KeyPress)code=XLookupKeysym(&e.xkey,(e.xkey.state&ShiftMask)?1:0);
+ if(e.type==ButtonPress)code=100000+e.xbutton.button+((e.xbutton.state&ControlMask)?100:0);
+ if(code!=key)return 0;
+ XNextEvent(d,&e);return 1;
+}

@@ -1,0 +1,16 @@
+running 12 tests
+test reader::tests::cancel ... ok
+test reader::tests::ordinary ... ok
+test vector::tests::alpha_and_clip ... ok
+test vector::tests::clip_restore_and_orientation ... ok
+test vector::tests::even_odd_and_translation ... ok
+test vector::tests::invisible_field_skips_font ... ok
+test vector::tests::rectangle_fast_path_and_fallback ... ok
+test reader::tests::cid ... ok
+test vector::tests::field_bounds ... ok
+test reader::tests::form ... ok
+test reader::tests::password ... ok
+test reader::tests::deferred_jpeg_and_save ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+

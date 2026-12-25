@@ -1,0 +1,846 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use lopdf::{content::Content, Dictionary as Dict, Document as Doc, Object as O, ObjectId as Id};
+use std::{
+    collections::HashMap as Map,
+    ffi::{c_void, CString},
+    io::Read,
+};
+type Face = *mut c_void;
+extern "C" {
+    fn newface(p: *const u8, len: i64) -> Face;
+    fn FT_Done_Face(f: Face) -> i32;
+    fn glyph(
+        f: Face,
+        code: i32,
+        name: *const i8,
+        size: i32,
+        m: *mut i32,
+        data: *mut *const u8,
+    ) -> i32;
+}
+fn num(o: &O) -> Option<f32> {
+    o.as_float().ok().filter(|v| v.is_finite())
+}
+fn get<'a>(doc: &'a Doc, d: &'a Dict, k: &[u8]) -> Option<&'a O> {
+    d.get_deref(k, doc).ok()
+}
+fn inherited<'a>(doc: &'a Doc, id: Id, key: &[u8]) -> Option<&'a O> {
+    let mut d = doc.get_dictionary(id).ok()?;
+    for _ in 0..64 {
+        if let Some(o) = get(doc, d, key) {
+            return Some(o);
+        }
+        d = get(doc, d, b"Parent")?.as_dict().ok()?;
+    }
+    None
+}
+struct Font {
+    face: Face,
+    _bytes: Vec<u8>,
+    names: Map<u8, CString>,
+    widths: Map<u16, f32>,
+    cid: bool,
+    gids: Vec<u8>,
+    default_width: f32,
+}
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe {
+            FT_Done_Face(self.face);
+        }
+    }
+}
+impl Font {
+    fn read(doc: &Doc, d: &Dict) -> Option<Self> {
+        let cid = get(doc, d, b"Subtype")?.as_name().ok()? == b"Type0";
+        if cid && get(doc, d, b"Encoding")?.as_name().ok()? != b"Identity-H" {
+            return None;
+        }
+        let d = if cid {
+            doc.dereference(get(doc, d, b"DescendantFonts")?.as_array().ok()?.first()?)
+                .ok()?
+                .1
+                .as_dict()
+                .ok()?
+        } else {
+            d
+        };
+        let default_width = get(doc, d, b"DW").and_then(num).unwrap_or(1000.) / 1000.;
+        let gids = get(doc, d, b"CIDToGIDMap")
+            .and_then(|o| o.as_stream().ok())
+            .and_then(|st| st.get_plain_content().ok())
+            .unwrap_or_default();
+        let mut names = Map::new();
+        let mut widths = Map::new();
+        if let Some(arr) = get(doc, d, b"Encoding")
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| get(doc, d, b"Differences"))
+            .and_then(|o| o.as_array().ok())
+        {
+            let mut i = 0;
+            for o in arr {
+                if let Ok(v) = o.as_i64() {
+                    i = v
+                } else if let Ok(v) = o.as_name() {
+                    names.insert(i as u8, CString::new(v).ok()?);
+                    i = i.saturating_add(1)
+                }
+            }
+        }
+        let first = get(doc, d, b"FirstChar").and_then(num).unwrap_or(0.) as usize;
+        if let Some(arr) = get(doc, d, b"Widths").and_then(|o| o.as_array().ok()) {
+            for (i, o) in arr.iter().take(256).enumerate() {
+                widths.insert(first.saturating_add(i) as u16, num(o)? / 1000.);
+            }
+        }
+        if let Some(arr) = get(doc, d, b"W").and_then(|o| o.as_array().ok()) {
+            let mut it = arr.iter();
+            let mut budget = 131072usize;
+            while let Some(start) = it.next() {
+                let first = u16::try_from(start.as_i64().ok()?).ok()?;
+                let o = it.next()?;
+                if let Ok(ws) = o.as_array() {
+                    for (i, w) in ws.iter().enumerate() {
+                        budget = budget.checked_sub(1)?;
+                        widths.insert(first.checked_add(u16::try_from(i).ok()?)?, num(w)? / 1000.);
+                    }
+                } else {
+                    let last = u16::try_from(o.as_i64().ok()?).ok()?;
+                    let w = num(it.next()?)? / 1000.;
+                    for c in first..=last {
+                        budget = budget.checked_sub(1)?;
+                        widths.insert(c, w);
+                    }
+                }
+            }
+        }
+        let bytes = if let Some(st) = get(doc, d, b"FontDescriptor")
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|dd| {
+                [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"]
+                    .iter()
+                    .find_map(|k| get(doc, dd, k))
+            })
+            .and_then(|o| o.as_stream().ok())
+        {
+            st.get_plain_content().ok()?
+        } else {
+            let base = std::str::from_utf8(get(doc, d, b"BaseFont")?.as_name().ok()?).ok()?;
+            let family = if base.contains("Times") {
+                "NimbusRoman"
+            } else if base.contains("Courier") {
+                "NimbusMonoPS"
+            } else {
+                "NimbusSans"
+            };
+            let style = match (
+                base.contains("Bold"),
+                base.contains("Italic") || base.contains("Oblique"),
+            ) {
+                (true, true) => "BoldItalic",
+                (true, false) => "Bold",
+                (_, true) => "Italic",
+                _ => "Regular",
+            };
+            std::fs::read(format!(
+                "/usr/share/fonts/opentype/urw-base35/{family}-{style}.otf"
+            ))
+            .ok()?
+        };
+        let face = unsafe { newface(bytes.as_ptr(), bytes.len() as i64) };
+        if face.is_null() {
+            return None;
+        }
+        Some(Font {
+            face,
+            _bytes: bytes,
+            names,
+            widths,
+            cid,
+            gids,
+            default_width,
+        })
+    }
+}
+pub struct Pdf {
+    pub doc: Doc,
+    pub images: Option<crate::lazy::Images>,
+    resources: Dict,
+    pub rotation: i32,
+    pub protected: bool,
+    pub pages: Vec<Id>,
+    pub id: Id,
+    top: f32,
+    left: f32,
+    ops: Content,
+    fonts: Map<Vec<u8>, Font>,
+}
+struct Canvas<'a> {
+    out: &'a mut [u32],
+    w: usize,
+    h: usize,
+    x: f32,
+    y: f32,
+    s: f32,
+}
+impl Canvas<'_> {
+    fn point(&self, a: f32, b: f32) -> (f32, f32) {
+        (a * self.s - self.x, self.y - b * self.s)
+    }
+    fn text(&mut self, f: &Font, c: u16, sz: f32, x: f32, y: f32, color: u32) -> Option<f32> {
+        let (px, py) = self.point(x, y);
+        let scale = sz * self.s;
+        let advance = f
+            .widths
+            .get(&c)
+            .copied()
+            .or(f.cid.then_some(f.default_width))
+            .map(|v| v * sz);
+        if advance.is_some()
+            && (py < -scale * 2.
+                || py > self.h as f32 + scale * 2.
+                || px < -scale * 3.
+                || px > self.w as f32 + scale * 2.)
+        {
+            return advance;
+        }
+        let mut m = [0; 6];
+        let mut p = std::ptr::null();
+        let name = f
+            .names
+            .get(&(c as u8))
+            .map_or(std::ptr::null(), |v| v.as_ptr());
+        if unsafe {
+            glyph(
+                f.face,
+                if f.cid {
+                    let i = 2 * c as usize;
+                    let gid = if f.gids.is_empty() {
+                        c
+                    } else {
+                        u16::from_be_bytes(f.gids.get(i..i + 2)?.try_into().ok()?)
+                    };
+                    -1 - gid as i32
+                } else {
+                    c as i32
+                },
+                name,
+                (scale * 64.).clamp(1., 131072.) as i32,
+                m.as_mut_ptr(),
+                &mut p,
+            )
+        } == 0
+        {
+            return None;
+        }
+        let [l, t, w, h, stride, adv] = m;
+        let ox = (px.round() as i32).saturating_add(l);
+        let oy = (py.round() as i32).saturating_sub(t);
+        for j in 0..h {
+            let yy = oy.saturating_add(j) as usize;
+            if yy >= self.h {
+                continue;
+            }
+            for i in 0..w {
+                let xx = ox.saturating_add(i) as usize;
+                if xx >= self.w {
+                    continue;
+                }
+                let a = unsafe { *p.add(j as usize * stride as usize + i as usize) } as u32;
+                let dst = &mut self.out[yy * self.w + xx];
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 {
+                    *dst = 0xff000000 | color;
+                    continue;
+                }
+                let mut rgb = 0;
+                for shift in [0, 8, 16] {
+                    rgb |= ((((color >> shift) & 255) * a
+                        + ((*dst >> shift) & 255) * (255 - a)
+                        + 127)
+                        / 255)
+                        << shift;
+                }
+                *dst = rgb | 0xff000000;
+            }
+        }
+        Some(advance.unwrap_or(adv as f32 / 64. / self.s))
+    }
+    fn image(
+        &mut self,
+        doc: &Doc,
+        st: &lopdf::Stream,
+        m: [f32; 6],
+        index: Option<&crate::lazy::Images>,
+        id: Option<Id>,
+    ) -> Option<()> {
+        let d = &st.dict;
+        let mut iw = num(get(doc, d, b"Width")?)? as usize;
+        let mut ih = num(get(doc, d, b"Height")?)? as usize;
+        let channels = match get(doc, d, b"ColorSpace")?.as_name().ok()? {
+            b"DeviceRGB" => 3,
+            b"DeviceGray" => 1,
+            _ => return None,
+        };
+        if iw == 0
+            || ih == 0
+            || iw > 50000
+            || ih > 50000
+            || num(get(doc, d, b"BitsPerComponent")?)? != 8.
+        {
+            return None;
+        }
+        let [a, b, c, e, u, v] = m;
+        if b != 0. || c != 0. || a <= 0. || e <= 0. {
+            return None;
+        }
+        let (x, y) = self.point(u, v + e);
+        let (dw, dh) = (a * self.s, e * self.s);
+        if x >= self.w as f32 || y >= self.h as f32 || x + dw <= 0. || y + dh <= 0. {
+            return Some(());
+        }
+        let input: Box<dyn Read + '_> = if let (Some(index), Some(id)) = (index, id) {
+            if let Some(stream) = index.open(id).ok()? {
+                Box::new(std::io::BufReader::with_capacity(32768, stream))
+            } else {
+                Box::new(st.content.as_slice())
+            }
+        } else {
+            Box::new(st.content.as_slice())
+        };
+        let filter = get(doc, d, b"Filter")
+            .map(|o| o.as_name().unwrap_or(b"?"))
+            .unwrap_or(b"");
+        let mut src: Box<dyn Read> = match filter {
+            b"FlateDecode" => {
+                if d.has(b"DecodeParms") {
+                    Box::new(std::io::Cursor::new(st.decompressed_content().ok()?))
+                } else {
+                    Box::new(flate2::read::ZlibDecoder::new(input))
+                }
+            }
+            b"DCTDecode" => {
+                let mut dec = jpeg_decoder::Decoder::new(input);
+                dec.set_max_decoding_buffer_size(128 << 20);
+                dec.read_info().ok()?;
+                let info = dec.info()?;
+                if (info.width as usize, info.height as usize) != (iw, ih)
+                    || info.pixel_format.pixel_bytes() != channels
+                {
+                    return None;
+                }
+                let scale = (dw / iw as f32).max(dh / ih as f32).min(1.);
+                let (sw, sh) = dec
+                    .scale(
+                        (scale * iw as f32).ceil().max(1.) as u16,
+                        (scale * ih as f32).ceil().max(1.) as u16,
+                    )
+                    .ok()?;
+                iw = sw as usize;
+                ih = sh as usize;
+                Box::new(std::io::Cursor::new(dec.decode().ok()?))
+            }
+            b"" => input,
+            _ => return None,
+        };
+        let mask = if let Some(o) = get(doc, d, b"SMask") {
+            let st = o.as_stream().ok()?;
+            let mw = num(get(doc, &st.dict, b"Width")?)? as usize;
+            let mh = num(get(doc, &st.dict, b"Height")?)? as usize;
+            if mw == 0
+                || mh == 0
+                || mw > 50000
+                || mh > 50000
+                || num(get(doc, &st.dict, b"BitsPerComponent")?)? != 8.
+            {
+                return None;
+            }
+            let data = st.get_plain_content().ok()?;
+            if data.len() != mw * mh {
+                return None;
+            }
+            Some((mw, mh, data))
+        } else {
+            None
+        };
+        let mut row = vec![0; iw * channels];
+        let mut read = 0;
+        let cols: Vec<_> = (0..self.w)
+            .filter_map(|i| {
+                let k = ((i as f32 + 0.5 - x) / (a * self.s) * iw as f32).floor();
+                (k >= 0. && k < iw as f32).then_some((i, (k as usize) * channels))
+            })
+            .collect();
+        for j in 0..self.h {
+            let k = ((j as f32 + 0.5 - y) / (e * self.s) * ih as f32).floor();
+            if k < 0. || k >= ih as f32 {
+                continue;
+            }
+            while read <= k as usize {
+                src.read_exact(&mut row).ok()?;
+                read += 1
+            }
+            let line = &mut self.out[j * self.w..(j + 1) * self.w];
+            for &(i, z) in &cols {
+                let rgb = if channels == 1 {
+                    row[z] as u32 * 0x10101
+                } else {
+                    u32::from_be_bytes([0, row[z], row[z + 1], row[z + 2]])
+                };
+                if let Some((mw, mh, data)) = &mask {
+                    let a = data[(k as usize * mh / ih) * mw + (z / channels) * mw / iw] as u32;
+                    let mut blend = 0;
+                    for shift in [0, 8, 16] {
+                        blend |= ((((rgb >> shift) & 255) * a
+                            + ((line[i] >> shift) & 255) * (255 - a)
+                            + 127)
+                            / 255)
+                            << shift;
+                    }
+                    line[i] = blend | 0xff000000;
+                } else {
+                    line[i] = rgb | 0xff000000;
+                }
+            }
+        }
+        Some(())
+    }
+}
+#[derive(Clone, Default)]
+struct State {
+    font: Vec<u8>,
+    size: f32,
+    sx: f32,
+    sy: f32,
+    tx: f32,
+    ty: f32,
+    lx: f32,
+    leading: f32,
+    color: u32,
+    stroke: u32,
+    alpha: [f64; 2],
+    m: [f32; 6],
+    space: f32,
+    word: f32,
+}
+impl Pdf {
+    pub fn from_doc(doc: Doc, protected: bool) -> Option<Self> {
+        let pages: Vec<_> = doc.get_pages().into_values().collect();
+        Some(Self {
+            id: *pages.first()?,
+            rotation: 0,
+            protected,
+            doc,
+            images: None,
+            pages,
+            top: 0.,
+            left: 0.,
+            resources: Dict::new(),
+            fonts: Map::new(),
+            ops: Content { operations: vec![] },
+        })
+    }
+    pub fn load(&mut self, n: i32, size: &mut [f32; 2]) -> bool {
+        self.prepare(n, size).is_some()
+    }
+    fn prepare(&mut self, n: i32, size: &mut [f32; 2]) -> Option<()> {
+        self.id = *self.pages.get(n as usize)?;
+        let doc = &self.doc;
+        let id = self.id;
+        let b = inherited(doc, id, b"CropBox")
+            .or_else(|| inherited(doc, id, b"MediaBox"))?
+            .as_array()
+            .ok()?;
+        self.left = num(b.first()?)?;
+        self.top = num(b.get(3)?)?;
+        *size = [num(b.get(2)?)? - self.left, self.top - num(b.get(1)?)?];
+        // Release the previous page before inflating the next content stream.
+        self.ops.operations.clear();
+        if self.ops.operations.capacity() > 8192 {
+            self.ops.operations.shrink_to(1024);
+        }
+        self.resources = Dict::new();
+        self.fonts.clear();
+        let raw = Content::decode(&doc.get_page_content(id).ok()?).ok()?;
+        let empty = Dict::new();
+        let root = inherited(doc, id, b"Resources")
+            .and_then(|o| o.as_dict().ok())
+            .unwrap_or(&empty);
+        crate::expand::expand(
+            doc,
+            root,
+            raw.operations,
+            &mut self.resources,
+            &mut self.ops.operations,
+            &mut 0,
+            0,
+        )?;
+        self.rotation =
+            (inherited(doc, id, b"Rotate").and_then(num).unwrap_or(0.) as i32).rem_euclid(360);
+        if self.rotation % 90 != 0 {
+            return None;
+        }
+        for op in &self.ops.operations {
+            let arg = &op.operands;
+            match op.operator.as_str() {
+                "BT" | "BMC" | "BDC" | "EMC" | "MP" | "DP" | "i" | "M" | "ri" => {}
+                "gs" => {
+                    self.opacity(arg.first()?.as_name().ok()?)?;
+                }
+                "W" | "W*" => {}
+                "Tm" => {
+                    if num(arg.get(1)?)? != 0. || num(arg.get(2)?)? != 0. {
+                        return None;
+                    }
+                }
+                "Do" => {
+                    let res = &self.resources;
+                    let objs = get(doc, res, b"XObject")?.as_dict().ok()?;
+                    let d = &get(doc, objs, arg.first()?.as_name().ok()?)?
+                        .as_stream()
+                        .ok()?
+                        .dict;
+                    if d.has(b"Mask")
+                        || d.has(b"Decode")
+                        || d.has(b"ImageMask")
+                        || get(doc, d, b"Subtype")?.as_name().ok()? != b"Image"
+                        || num(get(doc, d, b"BitsPerComponent")?)? != 8.
+                        || !matches!(
+                            get(doc, d, b"ColorSpace")?.as_name().ok()?,
+                            b"DeviceRGB" | b"DeviceGray"
+                        )
+                    {
+                        return None;
+                    }
+                    if let Some(f) = get(doc, d, b"Filter") {
+                        if !matches!(f.as_name().ok()?, b"FlateDecode" | b"DCTDecode") {
+                            return None;
+                        }
+                    }
+                }
+                "q" | "Q" | "cm" | "Tf" | "Td" | "TD" | "T*" | "Tc" | "Tw" | "TL" | "TJ" | "Tj"
+                | "'" | "ET" | "g" | "G" | "rg" | "RG" | "m" | "l" | "c" | "v" | "y" | "re"
+                | "h" | "w" | "j" | "J" | "d" | "S" | "s" | "f" | "F" | "f*" | "b" | "b*" | "B"
+                | "B*" | "n" => {}
+                _ => return None,
+            }
+        }
+
+        if let Some(fonts) = get(doc, &self.resources, b"Font").and_then(|o| o.as_dict().ok()) {
+            for (name, f) in fonts.iter() {
+                let d = doc.dereference(f).ok()?.1.as_dict().ok()?;
+                if !matches!(
+                    get(doc, d, b"Subtype")?.as_name().ok()?,
+                    b"Type1" | b"TrueType" | b"Type0"
+                ) {
+                    return None;
+                }
+                self.fonts.insert(name.clone(), Font::read(doc, d)?);
+            }
+        }
+        Some(())
+    }
+    fn opacity(&self, key: &[u8]) -> Option<[Option<f64>; 2]> {
+        let doc = &self.doc;
+        let res = &self.resources;
+        let group = get(doc, res, b"ExtGState")?.as_dict().ok()?;
+        let d = get(doc, group, key)?.as_dict().ok()?;
+        Some([b"ca", b"CA"].map(|k| get(doc, d, k).and_then(num).map(f64::from)))
+    }
+    pub fn find(&self, i: i32, t: &str, xy: &mut [f32; 2]) -> bool {
+        *xy = [0., 0.];
+        self.doc
+            .extract_text(&[i as u32 + 1])
+            .is_ok_and(|v| v.to_lowercase().contains(&t.to_lowercase()))
+    }
+    pub fn paint(&self, out: &mut [u32], w: i32, x: i32, y: i32, s: f32, gray: bool) -> Option<()> {
+        let mut cv = Canvas {
+            w: w as usize,
+            h: out.len() / w as usize,
+            out,
+            x: x as f32 + self.left * s,
+            y: self.top * s - y as f32,
+            s,
+        };
+        let mut g = State {
+            alpha: [1., 1.],
+            m: [1., 0., 0., 1., 0., 0.],
+            ..Default::default()
+        };
+        let mut stack = vec![];
+        // The caller fills with opaque white. X11 depth 24 ignores the alpha byte.
+        let mut values = Vec::with_capacity(6);
+        let mut paths = crate::vector::Paths::new(w, cv.h as i32, cv.x, cv.y, s);
+        for op in &self.ops.operations {
+            let args = &op.operands;
+            let v = |i: usize| num(args.get(i)?);
+            let code = op.operator.as_str();
+            if matches!(
+                code,
+                "q" | "Q"
+                    | "cm"
+                    | "m"
+                    | "l"
+                    | "c"
+                    | "v"
+                    | "y"
+                    | "M"
+                    | "re"
+                    | "h"
+                    | "w"
+                    | "J"
+                    | "j"
+                    | "d"
+                    | "W"
+                    | "W*"
+                    | "n"
+                    | "f"
+                    | "F"
+                    | "f*"
+                    | "S"
+                    | "s"
+                    | "b"
+                    | "b*"
+                    | "B"
+                    | "B*"
+            ) {
+                values.clear();
+                for a in args {
+                    if let Ok(ar) = a.as_array() {
+                        for n in ar {
+                            values.push(num(n)? as f64)
+                        }
+                    } else {
+                        values.push(num(a)? as f64)
+                    }
+                }
+                paths.cmd(cv.out, code, &values, g.color, g.stroke, g.alpha)?;
+            }
+            match op.operator.as_str() {
+                "q" => stack.push(g.clone()),
+                "Q" => g = stack.pop()?,
+                "cm" => {
+                    let [a, b, c, d, e, f] = g.m;
+                    g.m = [
+                        a * v(0)? + c * v(1)?,
+                        b * v(0)? + d * v(1)?,
+                        a * v(2)? + c * v(3)?,
+                        b * v(2)? + d * v(3)?,
+                        a * v(4)? + c * v(5)? + e,
+                        b * v(4)? + d * v(5)? + f,
+                    ];
+                }
+                "Do" => {
+                    let res = &self.resources;
+                    let objs = get(&self.doc, res, b"XObject")?.as_dict().ok()?;
+                    let (id, obj) = self
+                        .doc
+                        .dereference(objs.get(args.first()?.as_name().ok()?).ok()?)
+                        .ok()?;
+                    cv.image(
+                        &self.doc,
+                        obj.as_stream().ok()?,
+                        g.m,
+                        self.images.as_ref(),
+                        id,
+                    )?;
+                }
+                "BT" => {
+                    g.sx = 1.;
+                    g.sy = 1.;
+                    g.tx = 0.;
+                    g.ty = 0.;
+                    g.lx = 0.;
+                }
+                "Tf" => {
+                    g.font = args.first()?.as_name().ok()?.to_vec();
+                    g.size = v(1)?;
+                }
+                "Td" | "TD" => {
+                    g.lx += g.sx * v(0)?;
+                    g.tx = g.lx;
+                    g.ty += g.sy * v(1)?;
+                    if op.operator == "TD" {
+                        g.leading = -v(1)?;
+                    }
+                }
+                "Tm" => {
+                    g.sx = v(0)?;
+                    g.sy = v(3)?;
+                    g.lx = v(4)?;
+                    g.tx = g.lx;
+                    g.ty = v(5)?;
+                }
+                "TL" => g.leading = v(0)?,
+                "Tc" => g.space = v(0)?,
+                "Tw" => g.word = v(0)?,
+                "T*" => {
+                    g.tx = g.lx;
+                    g.ty -= g.sy * g.leading;
+                }
+                "TJ" | "Tj" | "'" => {
+                    if op.operator == "'" {
+                        g.tx = g.lx;
+                        g.ty -= g.sy * g.leading;
+                    }
+                    let font = self.fonts.get(&g.font)?;
+                    let items = if op.operator == "TJ" {
+                        args.first()?.as_array().ok()?
+                    } else {
+                        args
+                    };
+                    for item in items {
+                        if let Ok(text) = item.as_str() {
+                            for unit in text.chunks(if font.cid { 2 } else { 1 }) {
+                                let code = if font.cid {
+                                    u16::from_be_bytes(unit.try_into().ok()?)
+                                } else {
+                                    unit[0] as u16
+                                };
+                                let scale = (g.sy * g.m[3]).abs();
+                                if scale < 0.00001 {
+                                    continue;
+                                }
+                                g.tx += g.sx
+                                    * (cv.text(
+                                        font,
+                                        code,
+                                        g.size * scale,
+                                        g.tx * g.m[0] + g.m[4],
+                                        g.ty * g.m[3] + g.m[5],
+                                        g.color,
+                                    )? / scale
+                                        + g.space
+                                        + if code == 32 { g.word } else { 0. });
+                            }
+                        } else {
+                            g.tx -= g.sx * num(item)? * g.size / 1000.;
+                        }
+                    }
+                }
+                "g" => g.color = (v(0)?.clamp(0., 1.) * 255.) as u32 * 0x10101,
+                "rg" => {
+                    g.color = u32::from_be_bytes([
+                        0,
+                        (v(0)? * 255.) as u8,
+                        (v(1)? * 255.) as u8,
+                        (v(2)? * 255.) as u8,
+                    ])
+                }
+                "G" => g.stroke = (v(0)?.clamp(0., 1.) * 255.) as u32 * 0x10101,
+                "RG" => {
+                    g.stroke = u32::from_be_bytes([
+                        0,
+                        (v(0)? * 255.) as u8,
+                        (v(1)? * 255.) as u8,
+                        (v(2)? * 255.) as u8,
+                    ])
+                }
+                "gs" => {
+                    self.set_mask(args.first()?.as_name().ok()?, &cv, &mut paths, g.m)?;
+                    for (i, a) in self
+                        .opacity(args.first()?.as_name().ok()?)?
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if let Some(a) = a {
+                            g.alpha[i] = a
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        crate::reader::draw_fields(self, cv.out, &mut paths);
+        drop(paths);
+        if gray {
+            for p in cv.out {
+                *p = (((((*p >> 16) & 255) * 77 + ((*p >> 8) & 255) * 150 + (*p & 255) * 29) >> 8)
+                    & 255)
+                    * 0x10101;
+            }
+        }
+        Some(())
+    }
+}
+
+impl Pdf {
+    fn set_mask(
+        &self,
+        key: &[u8],
+        cv: &Canvas,
+        paths: &mut crate::vector::Paths,
+        m: [f32; 6],
+    ) -> Option<()> {
+        let doc = &self.doc;
+        let res = &self.resources;
+        let states = get(doc, res, b"ExtGState")?.as_dict().ok()?;
+        let d = get(doc, states, key)?.as_dict().ok()?;
+        if let Some(mode) = get(doc, d, b"BM").and_then(|v| v.as_name().ok()) {
+            paths.blend(mode);
+        }
+        let Some(mask) = get(doc, d, b"SMask") else {
+            return Some(());
+        };
+        if mask.as_name().ok() == Some(b"None") {
+            paths.reset_mask();
+            return Some(());
+        }
+        let mask = mask.as_dict().ok()?;
+        let lum = get(doc, mask, b"S")?.as_name().ok()? == b"Luminosity";
+        let group = get(doc, mask, b"G")?.as_stream().ok()?;
+        let content = Content::decode(&group.get_plain_content().ok()?).ok()?;
+        let mut values = vec![0; cv.w * cv.h];
+        let mut layer = crate::vector::Paths::new(cv.w as i32, cv.h as i32, cv.x, cv.y, cv.s);
+        layer.cmd(&mut values, "cm", &m.map(f64::from), 0, 0, [1., 1.])?;
+        if let Some(mat) = get(doc, &group.dict, b"Matrix") {
+            let a = mat
+                .as_array()
+                .ok()?
+                .iter()
+                .map(|o| num(o).map(f64::from))
+                .collect::<Option<Vec<_>>>()?;
+            layer.cmd(&mut values, "cm", &a, 0, 0, [1., 1.])?;
+        }
+        let mut fill = 0;
+        let mut stroke = 0;
+        let mut stack = vec![];
+        for op in content.operations {
+            let a = op
+                .operands
+                .iter()
+                .map(|o| num(o).map(f64::from))
+                .collect::<Option<Vec<_>>>()?;
+            let code = op.operator.as_str();
+            match code {
+                "g" | "G" | "rg" | "RG" => {
+                    let c = if a.len() == 1 {
+                        (a[0].clamp(0., 1.) * 255.) as u32 * 0x10101
+                    } else {
+                        u32::from_be_bytes([
+                            0,
+                            (a.first()? * 255.) as u8,
+                            (a.get(1)? * 255.) as u8,
+                            (a.get(2)? * 255.) as u8,
+                        ])
+                    };
+                    if code == "g" || code == "rg" {
+                        fill = c
+                    } else {
+                        stroke = c
+                    }
+                }
+                "q" => stack.push((fill, stroke)),
+                "Q" => {
+                    (fill, stroke) = stack.pop()?;
+                }
+                _ => {}
+            }
+            layer.cmd(&mut values, code, &a, fill, stroke, [1., 1.])?;
+        }
+        drop(layer);
+        paths.set_mask(&values, cv.w as i32, cv.h as i32, lum)
+    }
+}

@@ -1,0 +1,8 @@
+0 0.9 idle CPU s 0.0
+0.9 W 14.56 CPU s 1.23
+1 0.10 idle CPU s 0.0
+0.10 W 13.78 CPU s 1.36
+2 0.10 idle CPU s 0.0
+0.10 W 14.51 CPU s 1.23
+3 0.9 idle CPU s 0.0
+0.9 W 14.21 CPU s 1.21
