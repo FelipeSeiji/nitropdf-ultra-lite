@@ -11,13 +11,11 @@ extern "C" {
     fn ask(args: *const *const i8, out: *mut u8, cap: i32) -> i32;
     fn ceilf(x: f32) -> f32;
     fn roundf(x: f32) -> f32;
-    fn toggle_gray() -> i32;
 }
 
 extern "C" {
     fn start(count: i32) -> i32;
     fn pixels(w: i32, h: i32, b: *mut u32) -> *mut u32;
-    fn grayscale() -> i32;
     fn show(
         buf: *const u32,
         w: i32,
@@ -159,7 +157,6 @@ unsafe fn run(
                     x,
                     y + row,
                     s,
-                    grayscale() != 0,
                 )
                 .is_none()
             {
@@ -238,10 +235,6 @@ unsafe fn run(
                 y = ((y + h / 2) as f32 * ratio) as i32 - wh / 2;
                 fit = false;
             }
-            99 => {
-                toggle_gray();
-                last = None;
-            }
             102 => fit = !fit,
             103 => {
                 if let Some(v) = dialog(&["--inputbox", "Ir para página"]) {
@@ -275,7 +268,7 @@ unsafe fn run(
                 }
             }
             65470 => {
-                dialog(&["--msgbox","N / P ou PgDown / PgUp   •   mudar página\nSetas ou roda   •   rolar\n+ / − ou Ctrl + roda   •   zoom\nC   •   alternar cinza e cores\nF   •   ajustar à janela      0   •   96 dpi\nG   •   ir à página      Home / End   •   início / fim\n/   •   pesquisar      R   •   próxima página com resultado\nF2 editar campos   •   F3 salvar cópia\nQ ou Esc   •   sair"]);
+                dialog(&["--msgbox","N / P ou PgDown / PgUp   •   mudar página\nSetas ou roda   •   rolar\n+ / − ou Ctrl + roda   •   zoom\nF   •   ajustar à janela      0   •   96 dpi\nG   •   ir à página      Home / End   •   início / fim\n/   •   pesquisar      R   •   próxima página com resultado\nF2 editar campos   •   F3 salvar cópia\nQ ou Esc   •   sair"]);
             }
             _ => {}
         }

@@ -31,7 +31,7 @@ int ask(char **args,char *out,int cap){
  if(pid<0||waitpid(pid,&status,0)<0||status||n==cap)return -1;
  return n;
 }
-static int gray,shm_ok,failed;
+static int shm_ok,failed;
 static XShmSegmentInfo seg;
 static XImage *shared;
 static int onerror(Display *display,XErrorEvent *err){failed=1;return 0;}
@@ -43,7 +43,6 @@ static Atom quit;
 int start(int count){
  mallopt(M_MMAP_THRESHOLD,256*1024);
  if(count<1||!(d=XOpenDisplay(NULL)))return 0;
- gray=getenv("NITRO_GRAY")!=NULL;
  shm_ok=!getenv("NITRO_NO_SHM") && XShmQueryExtension(d);
  int s=DefaultScreen(d);
  if(DefaultDepth(d,s)!=24||DefaultVisual(d,s)->red_mask!=0xff0000)return 0;
@@ -86,9 +85,7 @@ fail:
  if(shared){shared->data=NULL;XDestroyImage(shared);shared=NULL;}
  shm_ok=0;return fallback;
 }
-int toggle_gray(void){return gray=!gray;}
 unsigned char *pixels(int w,int h,unsigned char *fallback){return frame(w,h,fallback);}
-int grayscale(void){return gray;}
 void show(char *buf,int w,int h,int left,int top,int clear,int shift,const char *title){
  int rows=shift?abs(shift):h;
  int offset=shift>0?h-rows:0;
