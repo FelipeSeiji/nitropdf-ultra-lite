@@ -4,6 +4,8 @@ use lopdf::{Dictionary, Document, Object as O, ObjectId as Id};
 use std::os::unix::fs::OpenOptionsExt;
 pub struct Reader {
     pub pdf: Pdf,
+    source: Option<crate::demand::Source>,
+    current: i32,
     pub count: i32,
     pub dirty: bool,
     rotation: i32,
@@ -163,6 +165,13 @@ pub fn draw_fields(pdf: &Pdf, out: &mut [u32], p: &mut crate::vector::Paths) {
 }
 impl Reader {
     pub fn open(path: &str) -> Option<Self> {
+        let source = crate::demand::Source::open(path)?;
+        let mut reader = Self::from_pdf(source.page(0)?);
+        reader.count = source.count;
+        reader.source = Some(source);
+        Some(reader)
+    }
+    pub fn compatible(path: &str) -> Option<Self> {
         let loaded = crate::protected::load(
             path,
             |retry| {
@@ -179,7 +188,7 @@ impl Reader {
         );
         match loaded {
             Ok(Some((doc, protected, images))) => {
-                let mut r = Self::from_doc(doc, protected)?;
+                let mut r = Self::from_pdf(Pdf::from_doc(doc, protected)?);
                 r.pdf.images = images;
                 Some(r)
             }
@@ -190,21 +199,42 @@ impl Reader {
             }
         }
     }
-    fn from_doc(doc: Document, protected: bool) -> Option<Self> {
-        let pdf = Pdf::from_doc(doc, protected)?;
-        Some(Self {
+    fn from_pdf(pdf: Pdf) -> Self {
+        Self {
+            source: None,
+            current: 0,
             count: pdf.pages.len() as i32,
             pdf,
             dirty: false,
             rotation: 0,
             dim: [0.; 2],
-        })
+        }
     }
     pub fn mode(&self) -> &str {
-        "Rust"
+        if self.source.is_some() {
+            "Sob demanda"
+        } else {
+            "Integral"
+        }
     }
     pub fn load(&mut self, n: i32, size: &mut [f32; 2]) -> bool {
-        if !self.pdf.load(n, size) {
+        let local = if let Some(source) = &self.source {
+            if !source.valid() {
+                return false;
+            }
+            if n != self.current {
+                self.pdf.release_page();
+                let Some(pdf) = source.page(n) else {
+                    return false;
+                };
+                self.pdf = pdf;
+            }
+            0
+        } else {
+            n
+        };
+        self.current = n;
+        if !self.pdf.load(local, size) {
             return false;
         }
         self.dim = *size;
@@ -298,7 +328,50 @@ impl Reader {
         self.dirty = true;
         Some(())
     }
+    pub fn find_lowercase(&self, i: i32, term: &str, xy: &mut [f32; 2]) -> Option<bool> {
+        let Some(source) = &self.source else {
+            return Some(self.pdf.find_lowercase(i, term, xy));
+        };
+        if i == self.current {
+            return Some(self.pdf.find_lowercase(0, term, xy));
+        }
+        Some(source.page(i)?.find_lowercase(0, term, xy))
+    }
+    fn load_for_edit(&mut self) -> Option<()> {
+        let source = self.source.as_ref()?;
+        if !source.valid() {
+            return None;
+        }
+        let mut full = Self::compatible(&source.path())?;
+        if !source.valid() || full.count != self.count || !full.load(self.current, &mut [0.; 2]) {
+            return None;
+        }
+        *self = full;
+        Some(())
+    }
     pub fn edit(&mut self) {
+        if self.source.is_some() {
+            if !widgets(&self.pdf).iter().any(|f| f.editable) {
+                dialog(&["--msgbox", "Nenhum campo editável nesta página."]);
+                return;
+            }
+            if dialog(&[
+                "--inputbox",
+                "A edição carrega o PDF inteiro na memória. Digite EDITAR para continuar.",
+            ])
+            .as_deref()
+                != Some("EDITAR")
+            {
+                return;
+            }
+            if self.load_for_edit().is_none() {
+                dialog(&[
+                    "--error",
+                    "Falha ao carregar o documento completo para edição.",
+                ]);
+                return;
+            }
+        }
         if self.pdf.protected {
             dialog(&["--msgbox", "PDF protegido aberto somente para leitura."]);
             return;
@@ -327,7 +400,7 @@ impl Reader {
         ]);
     }
     fn write(&mut self, path: &str) -> std::io::Result<()> {
-        if self.pdf.protected || !self.dirty {
+        if self.source.is_some() || self.pdf.protected || !self.dirty {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         if let Some(index) = &self.pdf.images {
@@ -352,5 +425,91 @@ impl Reader {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{dictionary, Stream};
+    #[test]
+    fn page_lifetime_and_complete_form_copy() {
+        let dir = std::env::temp_dir().join(format!("nitro-page-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("source.pdf");
+        let copy = dir.join("copy.pdf");
+        let mut doc = Document::new();
+        let pages = doc.new_object_id();
+        let field = doc.add_object(dictionary! {
+            "Type"=>"Annot","Subtype"=>"Widget","FT"=>"Tx","T"=>lopdf::text_string("Name"),
+            "Rect"=>vec![1.into(),1.into(),80.into(),25.into()]
+        });
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type"=>"XObject","Subtype"=>"Image","Width"=>256,"Height"=>256,
+                "BitsPerComponent"=>8,"ColorSpace"=>"DeviceGray"
+            },
+            vec![7; 65536],
+        ));
+        let a = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 256 0 0 256 0 0 cm /Im Do Q".to_vec(),
+        ));
+        let b = doc.add_object(Stream::new(dictionary! {}, b"0 g 0 0 10 10 re f".to_vec()));
+        let first = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>pages,"Contents"=>a,
+        "Resources"=>dictionary!{"XObject"=>dictionary!{"Im"=>image}}});
+        let last = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>pages,"Contents"=>b,
+        "Annots"=>vec![field.into()]});
+        doc.objects.insert(pages,dictionary!{"Type"=>"Pages","Count"=>2,
+            "Kids"=>vec![first.into(),last.into()],"MediaBox"=>vec![0.into(),0.into(),256.into(),256.into()]}.into());
+        let root = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages,
+        "AcroForm"=>dictionary!{"Fields"=>vec![field.into()]}});
+        doc.trailer.set("Root", root);
+        doc.save(&path).unwrap();
+        let mut reader = Reader::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(reader.count, 2);
+        assert!(!reader.doc.objects.contains_key(&b));
+        assert!(reader.images.is_some());
+        let mut size = [0.; 2];
+        assert!(reader.load(0, &mut size));
+        let mut out = vec![u32::MAX; 256 * 256];
+        reader.paint(&mut out, 256, 0, 0, 1.).unwrap();
+        assert_eq!(out[0], 0xff070707);
+        assert!(reader.load(1, &mut size));
+        assert!(!reader.doc.objects.contains_key(&a));
+        assert!(!reader.doc.objects.contains_key(&image));
+        assert_eq!(size, [256., 256.]);
+        assert!(reader.load(0, &mut size));
+        assert!(reader.load(1, &mut size));
+        reader.load_for_edit().unwrap();
+        let widget = widgets(&reader.pdf).pop().unwrap();
+        reader.change(widget, "Felipe").unwrap();
+        reader.write(copy.to_str().unwrap()).unwrap();
+        let saved = Document::load(&copy).unwrap();
+        assert_eq!(saved.get_pages().len(), 2);
+        assert_eq!(
+            saved
+                .get_dictionary(field)
+                .unwrap()
+                .get(b"V")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            b"Felipe"
+        );
+        assert_eq!(
+            saved
+                .get_object(image)
+                .unwrap()
+                .as_stream()
+                .unwrap()
+                .content
+                .len(),
+            65536
+        );
+        let mut changed = Reader::open(path.to_str().unwrap()).unwrap();
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(!changed.load(1, &mut size));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

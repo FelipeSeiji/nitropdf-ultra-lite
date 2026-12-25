@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+mod demand;
 mod engine;
 mod expand;
 mod lazy;
@@ -52,6 +53,10 @@ fn main() {
 unsafe fn entry() {
     let mut args = std::env::args().skip(1);
     let mut file = args.next();
+    let compat = file.as_deref() == Some("--compat");
+    if compat {
+        file = args.next();
+    }
     let mut dpi = 96;
     if file.as_deref() == Some("-r") {
         dpi = args
@@ -64,7 +69,15 @@ unsafe fn entry() {
     let Some(path) = file.or_else(|| dialog(&["--getopenfilename", ".", "*.pdf"])) else {
         return;
     };
-    let Some(mut pdf) = reader::Reader::open(&path) else {
+    let opened = if compat {
+        reader::Reader::compatible(&path)
+    } else {
+        reader::Reader::open(&path)
+    };
+    let Some(mut pdf) = opened else {
+        if !compat {
+            dialog(&["--error","Não foi possível abrir sob demanda. Para PDFs protegidos ou incompatíveis, use --compat (leitura integral)."]);
+        }
         return;
     };
     let total = start(pdf.count);
@@ -97,14 +110,14 @@ unsafe fn run(
     let mut navigation = navigation::Navigation::default();
     let mut fit = false;
     let mut hit: Option<[f32; 2]> = None;
-    loop {
+    'viewer: loop {
         if loaded != n {
             if !pdf.load(n, &mut size)
                 || size
                     .iter()
                     .any(|a| !a.is_finite() || *a <= 0. || *a > 10000000.)
             {
-                return Err("Página inválida.");
+                return Err("Página inválida ou arquivo alterado. Para leitura integral, reabra com --compat.");
             }
             loaded = n;
             x = 0;
@@ -257,7 +270,11 @@ unsafe fn run(
                 for j in 0..total {
                     let i =
                         (n as i64 + j as i64 + (k == 114) as i64).rem_euclid(total as i64) as i32;
-                    if pdf.find_lowercase(i, &term, &mut xy) {
+                    let Some(found) = pdf.find_lowercase(i, &term, &mut xy) else {
+                        dialog(&["--error", "Falha ao ler uma página durante a pesquisa."]);
+                        continue 'viewer;
+                    };
+                    if found {
                         hit = Some(xy);
                         n = i;
                         break;

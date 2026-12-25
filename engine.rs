@@ -484,6 +484,13 @@ impl Pdf {
             ops: Vec::new(),
         })
     }
+    pub fn release_page(&mut self) {
+        self.fonts.clear();
+        self.ops = Vec::new();
+        self.resources = Dict::new();
+        self.doc.objects.clear();
+        self.images = None;
+    }
     pub fn load(&mut self, n: i32, size: &mut [f32; 2]) -> bool {
         self.prepare(n, size).is_some()
     }

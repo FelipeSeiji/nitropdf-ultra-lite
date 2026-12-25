@@ -15,6 +15,8 @@ sha256sum -c SHA256SUMS
 ./nitropdf
 ```
 
+A versão publicada anteriormente pode não ter leitura sob demanda. Para usar o código atual, compile com `sh build.sh` ou use o pacote com leitura sob demanda.
+
 ## Abrir um PDF
 
 Em Debian 13 x86-64 com X11 ou XWayland, execute `./nitropdf arquivo.pdf`. Para começar com zoom de 384 dpi, execute `./nitropdf -r 384 arquivo.pdf`. Sem caminho de arquivo, o KDialog abre um seletor. O programa não modifica os padrões do sistema.
@@ -42,15 +44,24 @@ O leitor agrupa entradas consecutivas iguais, com até 64 comandos por lote. A e
 
 O preenchimento direto em Rust atende retângulos opacos alinhados à grade de pixels, sem máscaras, recortes ou modos especiais. O restante segue pelo tiny-skia. O leitor descarta imagens fora da janela antes de decodificá-las. JPEGs usam a escala de decodificação mais próxima que cobre a resolução de exibição, até 1/8 da dimensão original. A redução pode alterar detalhes finos. Flate simples segue por linhas.
 
-A leitura sob demanda é parcial. O lopdf ainda lê o arquivo inteiro ao abrir. Depois da análise, o leitor libera os dados de imagens elegíveis a partir de 32 KiB e usa o descritor original para reler os trechos necessários. Preserva em memória os fluxos protegidos, máscaras, imagens com DecodeParms e objetos sem posição confirmada. Mantenha o PDF original inalterado enquanto estiver aberto. Alterações nos metadados do arquivo podem interromper a leitura. Antes de salvar o leitor restaura as imagens, o que pode elevar o pico de memória.
+## Leitura sob demanda
+
+Por padrão, `./nitropdf arquivo.pdf` consulta o índice no fim do arquivo, percorre a árvore de páginas e carrega os objetos da primeira página. Ao navegar, o leitor libera os objetos da página anterior antes de carregar a próxima. A busca mantém a página exibida e consulta uma página adicional por vez. O título indica o modo ativo.
+
+O uso de memória depende do índice, dos recursos compartilhados e da complexidade da página. Imagens elegíveis a partir de 32 KiB são lidas pelo descritor original. Máscaras, fluxos de objetos compactados e recursos complexos ainda podem exigir memória adicional. Mantenha o arquivo original inalterado durante a leitura.
+
+Use `./nitropdf --compat arquivo.pdf` para documentos protegidos, índices híbridos ou arquivos que falhem no modo sob demanda. Esse modo lê o arquivo inteiro. Para combinar com zoom, use `./nitropdf --compat -r 384 arquivo.pdf`.
+
+Ao editar um formulário com F2 no modo sob demanda, confirme com `EDITAR` para passar ao modo integral. Isso preserva as outras páginas ao salvar com F3 e pode aumentar o consumo de memória. Reabra a cópia para voltar ao modo sob demanda.
 
 ## Implementação
 
+- **demand.rs** resolve tabelas e fluxos de referências cruzadas, objetos compactados e recursos da página usando leituras posicionais.
 - **engine.rs** interpreta as operações gráficas, desenha caracteres, gerencia imagens e transforma grupos vetoriais de luminosidade ou alfa em máscaras. O tratamento de fontes Type 0 contempla Identity-H com índices de glifos e tabelas de larguras CID. As imagens podem ter máscara de cinza de 8 bits. O motor lê imagens e máscaras Flate simples por linha até a última linha necessária. Máscaras sem compressão usam os dados originais sem cópia. Para máscaras com filtros combinados ou DecodeParms, a decodificação continua integral.
 - **expand.rs** expande Form XObjects com matrizes, caixas de contorno e recursos locais. Impõe limites de profundidade, quantidade de grupos e operações.
 - **reader.rs** trabalha com rotação em múltiplos de 90°, busca, anotações básicas e campos AcroForm. O salvamento atualiza os valores e pede ao leitor que regenere a aparência dos campos.
 - **vector.rs** interpreta curvas, recortes, transparência e modos de mesclagem com tiny-skia 0.11.4 no próprio buffer X11. Os campos usam contornos de DejaVu Sans lidos com ttf-parser. A ausência de fonts-dejavu-core pode deixar os valores dos campos invisíveis. A ponte C em bridge.c liga o programa a X11, MIT-SHM, FreeType e diálogos. O código Rust usa lopdf 0.42 para ler e gravar objetos, flate2 e jpeg-decoder para imagens.
-- **protected.rs** usa as APIs de leitura e autenticação de lopdf em Rust. O arquivo é lido do disco uma vez. Se precisar de senha, o programa solicita pelo KDialog e reprocessa os dados em memória a cada tentativa, sem gravar uma cópia descriptografada em disco. A cobertura de documentos protegidos depende dos formatos aceitos pela biblioteca. Os documentos protegidos abrem em modo de leitura.
+- **protected.rs** no modo integral usa as APIs de leitura e autenticação de lopdf em Rust. O arquivo é lido do disco uma vez. Se precisar de senha, o programa solicita pelo KDialog e reprocessa os dados em memória a cada tentativa, sem gravar uma cópia descriptografada em disco. A cobertura de documentos protegidos depende dos formatos aceitos pela biblioteca. Os documentos protegidos abrem em modo de leitura.
 
 ## O que ainda é experimental
 

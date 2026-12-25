@@ -7,7 +7,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{FileExt, MetadataExt},
 };
-type Stamp = (u64, i64, i64, i64, i64);
+pub type Stamp = (u64, i64, i64, i64, i64);
 pub fn stamp(f: &File) -> io::Result<Stamp> {
     let m = f.metadata()?;
     Ok((
@@ -24,6 +24,10 @@ pub struct Images {
     slots: HashMap<ObjectId, (u64, usize)>,
 }
 impl Images {
+    pub fn from_slots(file: File, stamp: Stamp, slots: HashMap<ObjectId, (u64, usize)>) -> Self {
+        Self { file, stamp, slots }
+    }
+
     pub fn index(file: File, initial: Stamp, bytes: &[u8], doc: &mut Document) -> Option<Self> {
         if stamp(&file).ok()? != initial || !file.metadata().ok()?.is_file() {
             return None;
