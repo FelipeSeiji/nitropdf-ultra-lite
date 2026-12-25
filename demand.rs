@@ -11,7 +11,14 @@ use std::{
     os::unix::fs::FileExt,
 };
 
+#[path = "incremental.rs"]
+mod incremental;
+
 pub struct Source {
+    trailer: Dictionary,
+    previous: u64,
+    state: Option<lopdf::EncryptionState>,
+    changes: BTreeMap<Id, O>,
     file: File,
     stamp: crate::lazy::Stamp,
     entries: BTreeMap<u32, Entry>,
@@ -106,7 +113,7 @@ fn section(bytes: &[u8]) -> Option<(BTreeMap<u32, Entry>, Dictionary)> {
 }
 
 impl Source {
-    pub fn open(path: &str) -> Option<Self> {
+    pub fn open(path: &str, mut prompt: impl FnMut(bool) -> Option<String>) -> Option<Self> {
         let file = File::open(path).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;
@@ -118,6 +125,8 @@ impl Source {
         let mut pos: u64 = word(&mut &tail[at + 9..])?.parse().ok()?;
         let mut entries = BTreeMap::new();
         let mut offsets = vec![len];
+        let previous = pos;
+        let mut metadata = Dictionary::new();
         let mut root = None;
         loop {
             if pos >= len || offsets.contains(&pos) || offsets.len() > 256 {
@@ -135,8 +144,15 @@ impl Source {
                 }
                 n = (2 * n).min(cap);
             };
-            if trailer.has(b"Encrypt") || trailer.has(b"XRefStm") {
+            if trailer.has(b"XRefStm") {
                 return None;
+            }
+            for key in [b"Root".as_slice(), b"Size", b"Info", b"ID", b"Encrypt"] {
+                if !metadata.has(key) {
+                    if let Ok(value) = trailer.get(key) {
+                        metadata.set(key, value.clone());
+                    }
+                }
             }
             if root.is_none() {
                 root = trailer.get(b"Root").and_then(O::as_reference).ok()
@@ -155,6 +171,10 @@ impl Source {
         }));
         offsets.sort_unstable();
         let mut source = Self {
+            previous,
+            trailer: metadata,
+            state: None,
+            changes: BTreeMap::new(),
             file,
             stamp: initial,
             entries,
@@ -162,6 +182,28 @@ impl Source {
             root: root?,
             count: 0,
         };
+        if let Ok(enc) = source.trailer.get(b"Encrypt") {
+            let key = enc.as_reference().ok()?;
+            let mut auth = Document::new();
+            auth.trailer = source.trailer.clone();
+            auth.objects.insert(key, source.object(key, 0)?);
+            // Only the security dictionary and file ID are required by lopdf.
+            lopdf::encryption::PasswordAlgorithm::try_from(&auth).ok()?;
+            if auth.authenticate_password("").is_ok() {
+                auth.decrypt("").ok()?;
+            } else {
+                let mut retry = false;
+                loop {
+                    let password = prompt(retry)?;
+                    if auth.authenticate_password(&password).is_ok() {
+                        auth.decrypt(&password).ok()?;
+                        break;
+                    }
+                    retry = true;
+                }
+            }
+            source.state = Some(auth.encryption_state.take()?);
+        }
         let catalog = source.object(source.root, 0)?;
         let pages = catalog
             .as_dict()
@@ -188,14 +230,12 @@ impl Source {
         stamp(&self.file).ok() == Some(self.stamp)
     }
 
-    pub fn path(&self) -> String {
-        use std::os::fd::AsRawFd;
-        format!("/proc/self/fd/{}", self.file.as_raw_fd())
-    }
-
     fn object(&self, id: Id, depth: usize) -> Option<O> {
         if depth > 12 {
             return None;
+        }
+        if let Some(value) = self.changes.get(&id) {
+            return Some(value.clone());
         }
         let pos = match *self.entries.get(&id.0)? {
             Entry::Normal { offset, generation } if generation == id.1 => offset as u64,
@@ -230,6 +270,11 @@ impl Source {
                         st.content = bytes.get(start..start.checked_add(size)?)?.to_vec();
                     }
                 }
+                // The container of compressed objects is decrypted once, before
+                // ObjectStream parses it. Its members already contain plaintext.
+                if let Some(state) = &self.state {
+                    lopdf::encryption::decrypt_object(state, id, &mut value).ok()?;
+                }
                 return Some(value);
             }
             n = (n * 2).min(len);
@@ -239,6 +284,9 @@ impl Source {
     // Parse just the dictionary of large images. Confirm the exact stream
     // boundary before letting the renderer read directly from the descriptor.
     fn image(&self, id: Id) -> Option<(O, (u64, usize))> {
+        if self.state.is_some() {
+            return None;
+        }
         let Entry::Normal { offset, generation } = *self.entries.get(&id.0)? else {
             return None;
         };
@@ -350,7 +398,7 @@ impl Source {
                         doc.objects.insert(mask, self.object(mask, 0)?);
                     }
                 }
-                let mut pdf = crate::engine::Pdf::from_doc(doc, false)?;
+                let mut pdf = crate::engine::Pdf::from_doc(doc, self.state.is_some())?;
                 if !slots.is_empty() {
                     pdf.images = Some(crate::lazy::Images::from_slots(
                         self.file.try_clone().ok()?,

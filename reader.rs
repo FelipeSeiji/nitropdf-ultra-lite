@@ -2,6 +2,16 @@
 use crate::{dialog, engine::Pdf};
 use lopdf::{Dictionary, Document, Object as O, ObjectId as Id};
 use std::os::unix::fs::OpenOptionsExt;
+fn password(retry: bool) -> Option<String> {
+    dialog(&[
+        "--password",
+        if retry {
+            "Senha incorreta. Tente novamente ou cancele."
+        } else {
+            "Senha do documento"
+        },
+    ])
+}
 pub struct Reader {
     pub pdf: Pdf,
     source: Option<crate::demand::Source>,
@@ -165,27 +175,29 @@ pub fn draw_fields(pdf: &Pdf, out: &mut [u32], p: &mut crate::vector::Paths) {
 }
 impl Reader {
     pub fn open(path: &str) -> Option<Self> {
-        let source = crate::demand::Source::open(path)?;
-        let mut reader = Self::from_pdf(source.page(0)?);
+        let mut cancelled = false;
+        let source = crate::demand::Source::open(path, |retry| {
+            let value = password(retry);
+            cancelled = value.is_none();
+            value
+        });
+        if cancelled {
+            return None;
+        }
+        let Some((pdf, source)) = source.and_then(|src| Some((src.page(0)?, src))) else {
+            dialog(&[
+                "--error",
+                "Não foi possível abrir sob demanda. Para leitura integral, use --compat.",
+            ]);
+            return None;
+        };
+        let mut reader = Self::from_pdf(pdf);
         reader.count = source.count;
         reader.source = Some(source);
         Some(reader)
     }
     pub fn compatible(path: &str) -> Option<Self> {
-        let loaded = crate::protected::load(
-            path,
-            |retry| {
-                dialog(&[
-                    "--password",
-                    if retry {
-                        "Senha incorreta. Tente novamente ou cancele."
-                    } else {
-                        "Senha do documento"
-                    },
-                ])
-            },
-            true,
-        );
+        let loaded = crate::protected::load(path, password, true);
         match loaded {
             Ok(Some((doc, protected, images))) => {
                 let mut r = Self::from_pdf(Pdf::from_doc(doc, protected)?);
@@ -211,7 +223,9 @@ impl Reader {
         }
     }
     pub fn mode(&self) -> &str {
-        if self.source.is_some() {
+        if self.source.is_some() && self.pdf.protected {
+            "Sob demanda • protegido"
+        } else if self.source.is_some() {
             "Sob demanda"
         } else {
             "Integral"
@@ -303,7 +317,9 @@ impl Reader {
             .as_dict_mut()
             .ok()?
             .set("V", val);
-        if let Ok(root) = doc.trailer.get(b"Root").and_then(O::as_reference) {
+        if let Some(source) = &mut self.source {
+            source.record(doc, f.widget, f.field)?;
+        } else if let Ok(root) = doc.trailer.get(b"Root").and_then(O::as_reference) {
             let form = doc
                 .get_dictionary(root)
                 .ok()?
@@ -337,47 +353,18 @@ impl Reader {
         }
         Some(source.page(i)?.find_lowercase(0, term, xy))
     }
-    fn load_for_edit(&mut self) -> Option<()> {
-        let source = self.source.as_ref()?;
-        if !source.valid() {
-            return None;
-        }
-        let mut full = Self::compatible(&source.path())?;
-        if !source.valid() || full.count != self.count || !full.load(self.current, &mut [0.; 2]) {
-            return None;
-        }
-        *self = full;
-        Some(())
-    }
     pub fn edit(&mut self) {
-        if self.source.is_some() {
-            if !widgets(&self.pdf).iter().any(|f| f.editable) {
-                dialog(&["--msgbox", "Nenhum campo editável nesta página."]);
-                return;
-            }
-            if dialog(&[
-                "--inputbox",
-                "A edição carrega o PDF inteiro na memória. Digite EDITAR para continuar.",
-            ])
-            .as_deref()
-                != Some("EDITAR")
-            {
-                return;
-            }
-            if self.load_for_edit().is_none() {
-                dialog(&[
-                    "--error",
-                    "Falha ao carregar o documento completo para edição.",
-                ]);
-                return;
-            }
-        }
         if self.pdf.protected {
             dialog(&["--msgbox", "PDF protegido aberto somente para leitura."]);
             return;
         }
+        let fields = widgets(&self.pdf);
+        if !fields.iter().any(|f| f.editable) {
+            dialog(&["--msgbox", "Nenhum campo editável nesta página."]);
+            return;
+        }
         let mut changed = false;
-        for f in widgets(&self.pdf).into_iter().filter(|f| f.editable) {
+        for f in fields.into_iter().filter(|f| f.editable) {
             let suffix = if f.button.is_some() {
                 " (1 marcar, 0 desmarcar)"
             } else {
@@ -400,8 +387,13 @@ impl Reader {
         ]);
     }
     fn write(&mut self, path: &str) -> std::io::Result<()> {
-        if self.source.is_some() || self.pdf.protected || !self.dirty {
+        if self.pdf.protected || !self.dirty {
             return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        if let Some(source) = &self.source {
+            source.save_copy(path)?;
+            self.dirty = false;
+            return Ok(());
         }
         if let Some(index) = &self.pdf.images {
             index.restore(&mut self.pdf.doc)?;
@@ -481,10 +473,22 @@ mod tests {
         assert_eq!(size, [256., 256.]);
         assert!(reader.load(0, &mut size));
         assert!(reader.load(1, &mut size));
-        reader.load_for_edit().unwrap();
+
         let widget = widgets(&reader.pdf).pop().unwrap();
         reader.change(widget, "Felipe").unwrap();
+        assert!(reader.load(0, &mut size));
+        assert!(reader.load(1, &mut size));
+        assert_eq!(widgets(&reader.pdf)[0].value, "Felipe");
+        assert!(!reader.doc.objects.contains_key(&image));
+        assert!(reader.write(path.to_str().unwrap()).is_err());
+        assert!(reader.dirty);
         reader.write(copy.to_str().unwrap()).unwrap();
+        assert!(std::fs::read(&copy)
+            .unwrap()
+            .starts_with(&std::fs::read(&path).unwrap()));
+        let mut reopened = Reader::open(copy.to_str().unwrap()).unwrap();
+        assert!(reopened.load(1, &mut size));
+        assert_eq!(widgets(&reopened.pdf)[0].value, "Felipe");
         let saved = Document::load(&copy).unwrap();
         assert_eq!(saved.get_pages().len(), 2);
         assert_eq!(
@@ -507,6 +511,50 @@ mod tests {
                 .len(),
             65536
         );
+        // The encrypted fixture uses the same page tree, image and form.
+        let locked = dir.join("protected.pdf");
+        let mut original = Document::load(&path).unwrap();
+        let id = O::string_literal("1234567890123456");
+        original.trailer.set("ID", vec![id.clone(), id]);
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
+        let filter: std::sync::Arc<dyn CryptFilter> = std::sync::Arc::new(Aes128CryptFilter);
+        let state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V4 {
+            document: &original,
+            encrypt_metadata: true,
+            crypt_filters: std::collections::BTreeMap::from([(b"StdCF".to_vec(), filter)]),
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: "fixture-owner",
+            user_password: "fixture-reader",
+            permissions: lopdf::Permissions::all(),
+        })
+        .unwrap();
+        original.encrypt(&state).unwrap();
+        original.save(&locked).unwrap();
+        let path_str = locked.to_str().unwrap();
+        assert!(crate::demand::Source::open(path_str, |_| None).is_none());
+        let mut prompts = 0;
+        let source = crate::demand::Source::open(path_str, |retry| {
+            prompts += 1;
+            assert!(prompts <= 2);
+            Some(if retry { "fixture-reader" } else { "incorrect" }.to_owned())
+        })
+        .unwrap();
+        assert_eq!(prompts, 2);
+        let mut protected = Reader::from_pdf(source.page(0).unwrap());
+        protected.count = source.count;
+        protected.source = Some(source);
+        assert!(protected.protected);
+        assert!(!protected.doc.objects.contains_key(&b));
+        assert!(protected.load(0, &mut size));
+        out.fill(u32::MAX);
+        protected.paint(&mut out, 256, 0, 0, 1.).unwrap();
+        assert_eq!(out[0], 0xff070707);
+        assert!(protected.load(1, &mut size));
+        assert!(!protected.doc.objects.contains_key(&image));
+        let widget = widgets(&protected.pdf).pop().unwrap();
+        assert_eq!(widget.name, "Name");
+        assert!(protected.change(widget, "test").is_none());
         let mut changed = Reader::open(path.to_str().unwrap()).unwrap();
         std::fs::write(&path, b"changed").unwrap();
         assert!(!changed.load(1, &mut size));
