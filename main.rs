@@ -250,14 +250,14 @@ unsafe fn run(
                     let Some(v) = dialog(&["--inputbox", "Pesquisar texto"]) else {
                         continue;
                     };
-                    term = v;
+                    term = v.to_lowercase();
                 }
 
                 let mut xy = [0.; 2];
                 for j in 0..total {
                     let i =
                         (n as i64 + j as i64 + (k == 114) as i64).rem_euclid(total as i64) as i32;
-                    if pdf.find(i, &term, &mut xy) {
+                    if pdf.find_lowercase(i, &term, &mut xy) {
                         hit = Some(xy);
                         n = i;
                         break;
