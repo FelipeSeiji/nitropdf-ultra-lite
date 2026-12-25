@@ -214,9 +214,9 @@ impl Reader {
         }
         true
     }
-    pub fn paint(&self, out: &mut [u32], w: i32, x: i32, y: i32, s: f32, gray: bool) -> Option<()> {
+    pub fn paint(&self, out: &mut [u32], w: i32, x: i32, y: i32, s: f32) -> Option<()> {
         if self.rotation == 0 {
-            return self.pdf.paint(out, w, x, y, s, gray);
+            return self.pdf.paint(out, w, x, y, s);
         }
         let h = out.len() as i32 / w;
         let [pw, ph] = self.dim.map(|a| (a * s).ceil() as i32);
@@ -227,12 +227,12 @@ impl Reader {
             _ => return None,
         };
         if self.rotation == 180 {
-            self.pdf.paint(out, rw, u, v, s, gray)?;
+            self.pdf.paint(out, rw, u, v, s)?;
             out.reverse();
             return Some(());
         }
         let mut buf = vec![u32::MAX; out.len()];
-        self.pdf.paint(&mut buf, rw, u, v, s, gray)?;
+        self.pdf.paint(&mut buf, rw, u, v, s)?;
         for j in 0..h {
             for i in 0..w {
                 out[(j * w + i) as usize] = buf[match self.rotation {

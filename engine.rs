@@ -555,7 +555,7 @@ impl Pdf {
             .extract_text(&[i as u32 + 1])
             .is_ok_and(|v| v.to_lowercase().contains(&t.to_lowercase()))
     }
-    pub fn paint(&self, out: &mut [u32], w: i32, x: i32, y: i32, s: f32, gray: bool) -> Option<()> {
+    pub fn paint(&self, out: &mut [u32], w: i32, x: i32, y: i32, s: f32) -> Option<()> {
         let mut cv = Canvas {
             w: w as usize,
             h: out.len() / w as usize,
@@ -755,13 +755,6 @@ impl Pdf {
         }
         crate::reader::draw_fields(self, cv.out, &mut paths);
         drop(paths);
-        if gray {
-            for p in cv.out {
-                *p = (((((*p >> 16) & 255) * 77 + ((*p >> 8) & 255) * 150 + (*p & 255) * 29) >> 8)
-                    & 255)
-                    * 0x10101;
-            }
-        }
         Some(())
     }
 }

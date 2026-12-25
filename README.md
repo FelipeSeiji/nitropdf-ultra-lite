@@ -28,7 +28,6 @@ Em Debian 13 x86-64 com X11 ou XWayland, execute `./nitropdf arquivo.pdf`. Para 
 | Setas e roda | Rolar |
 | +, − ou Ctrl com roda | Ajustar zoom |
 | F e 0 | Ajustar à janela e restaurar 96 dpi |
-| C | Alternar escala de cinza |
 | G, Home e End | Ir para página, início ou fim |
 | / e R | Procurar texto por página e repetir |
 | Esc ou Q | Sair |
