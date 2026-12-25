@@ -1,7 +1,7 @@
 fn main() {
     assert!(std::process::Command::new("gcc")
         .args([
-            "-O2",
+            "-Os",
             "-fPIC",
             "-I/usr/include/freetype2",
             "-c",

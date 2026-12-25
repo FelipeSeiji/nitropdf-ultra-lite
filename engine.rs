@@ -172,7 +172,7 @@ pub struct Pdf {
     pub id: Id,
     top: f32,
     left: f32,
-    ops: Content,
+    ops: Vec<crate::expand::Command>,
     fonts: Map<Vec<u8>, Font>,
 }
 struct Canvas<'a> {
@@ -481,7 +481,7 @@ impl Pdf {
             left: 0.,
             resources: Dict::new(),
             fonts: Map::new(),
-            ops: Content { operations: vec![] },
+            ops: Vec::new(),
         })
     }
     pub fn load(&mut self, n: i32, size: &mut [f32; 2]) -> bool {
@@ -499,9 +499,9 @@ impl Pdf {
         self.top = num(b.get(3)?)?;
         *size = [num(b.get(2)?)? - self.left, self.top - num(b.get(1)?)?];
         // Release the previous page before inflating the next content stream.
-        self.ops.operations.clear();
-        if self.ops.operations.capacity() > 8192 {
-            self.ops.operations.shrink_to(1024);
+        self.ops.clear();
+        if self.ops.capacity() > 8192 {
+            self.ops.shrink_to(1024);
         }
         self.resources = Dict::new();
         self.fonts.clear();
@@ -515,7 +515,7 @@ impl Pdf {
             root,
             raw.operations,
             &mut self.resources,
-            &mut self.ops.operations,
+            &mut self.ops,
             &mut 0,
             0,
         )?;
@@ -524,9 +524,9 @@ impl Pdf {
         if self.rotation % 90 != 0 {
             return None;
         }
-        for op in &self.ops.operations {
+        for op in &self.ops {
             let arg = &op.operands;
-            match op.operator.as_str() {
+            match op.operator() {
                 "BT" | "BMC" | "BDC" | "EMC" | "MP" | "DP" | "i" | "M" | "ri" => {}
                 "gs" => {
                     self.opacity(arg.first()?.as_name().ok()?)?;
@@ -591,11 +591,11 @@ impl Pdf {
         let d = get(doc, group, key)?.as_dict().ok()?;
         Some([b"ca", b"CA"].map(|k| get(doc, d, k).and_then(num).map(f64::from)))
     }
-    pub fn find(&self, i: i32, t: &str, xy: &mut [f32; 2]) -> bool {
+    pub fn find_lowercase(&self, i: i32, t: &str, xy: &mut [f32; 2]) -> bool {
         *xy = [0., 0.];
         self.doc
             .extract_text(&[i as u32 + 1])
-            .is_ok_and(|v| v.to_lowercase().contains(&t.to_lowercase()))
+            .is_ok_and(|v| v.to_lowercase().contains(t))
     }
     pub fn paint(&self, out: &mut [u32], w: i32, x: i32, y: i32, s: f32) -> Option<()> {
         let mut cv = Canvas {
@@ -615,10 +615,10 @@ impl Pdf {
         // The caller fills with opaque white. X11 depth 24 ignores the alpha byte.
         let mut values = Vec::with_capacity(6);
         let mut paths = crate::vector::Paths::new(w, cv.h as i32, cv.x, cv.y, s);
-        for op in &self.ops.operations {
-            let args = &op.operands;
+        for op in &self.ops {
+            let args = op.operands.as_ref();
             let v = |i: usize| num(args.get(i)?);
-            let code = op.operator.as_str();
+            let code = op.operator();
             if matches!(
                 code,
                 "q" | "Q"
@@ -660,7 +660,7 @@ impl Pdf {
                 }
                 paths.cmd(cv.out, code, &values, g.color, g.stroke, g.alpha)?;
             }
-            match op.operator.as_str() {
+            match code {
                 "q" => stack.push(g.clone()),
                 "Q" => g = stack.pop()?,
                 "cm" => {
@@ -704,7 +704,7 @@ impl Pdf {
                     g.lx += g.sx * v(0)?;
                     g.tx = g.lx;
                     g.ty += g.sy * v(1)?;
-                    if op.operator == "TD" {
+                    if code == "TD" {
                         g.leading = -v(1)?;
                     }
                 }
@@ -723,12 +723,12 @@ impl Pdf {
                     g.ty -= g.sy * g.leading;
                 }
                 "TJ" | "Tj" | "'" => {
-                    if op.operator == "'" {
+                    if code == "'" {
                         g.tx = g.lx;
                         g.ty -= g.sy * g.leading;
                     }
                     let font = self.fonts.get(g.font)?;
-                    let items = if op.operator == "TJ" {
+                    let items = if code == "TJ" {
                         args.first()?.as_array().ok()?
                     } else {
                         args
