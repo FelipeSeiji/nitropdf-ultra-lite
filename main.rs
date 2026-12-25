@@ -170,11 +170,12 @@ unsafe fn run(
                 )
                 .is_none()
             {
-                return Err("Conteúdo de página não suportado pelo motor 1.0.0.");
+                return Err("Conteúdo de página não suportado pelo motor.");
             }
             let title = update_title.then(|| {
                 CString::new(format!(
-                    "NitroPDF Ultra Lite 1.0.0 [{}]  |  {} / {}  |  {} dpi  |  F1 ajuda  |  {}",
+                    "NitroPDF Ultra Lite {} [{}]  |  {} / {}  |  {} dpi  |  F1 ajuda  |  {}",
+                    env!("CARGO_PKG_VERSION"),
                     pdf.mode(),
                     n + 1,
                     total,

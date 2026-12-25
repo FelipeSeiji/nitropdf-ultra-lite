@@ -1,21 +1,20 @@
-# NitroPDF Ultra Lite 1.0.0
+# NitroPDF Ultra Lite 1.1.0
 
 Leitor de PDF ultraleve para Linux em Rust, com busca e preenchimento de formulários simples. Funciona com X11 ou XWayland e dispensa Cairo, QPDF, Poppler e MuPDF.
 
-[Baixar a versão 1.0.0 para Linux x86-64](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/tag/1.0.0) · [Licença AGPL](LICENSE)
+[Baixar a versão 1.1.0 para Linux x86-64](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/tag/1.1.0) · [Licença AGPL](LICENSE)
 
 ## Instalar e executar
 
-Baixe o arquivo `NitroPDF-1.0.0-linux-x86_64.tar.gz` da página da versão. No Debian 13, use as bibliotecas indicadas em [dependencias.txt](dependencias.txt), KDialog para os diálogos, fonts-urw-base35 e fonts-dejavu-core.
+Baixe o arquivo `NitroPDF-1.1.0-linux-x86_64.tar.gz` da página da versão. No Debian 13, use as bibliotecas indicadas em [dependencias.txt](dependencias.txt), KDialog para os diálogos, fonts-urw-base35 e fonts-dejavu-core.
 
 ```sh
-tar -xzf NitroPDF-1.0.0-linux-x86_64.tar.gz
+tar -xzf NitroPDF-1.1.0-linux-x86_64.tar.gz
 cd nitropdf-ultra-lite
 sha256sum -c SHA256SUMS
 ./nitropdf
 ```
 
-A versão publicada anteriormente pode não ter leitura sob demanda. Para usar o código atual, compile com `sh build.sh` ou use o pacote com leitura sob demanda.
 
 ## Abrir um PDF
 
