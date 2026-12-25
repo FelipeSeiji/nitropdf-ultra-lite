@@ -2,7 +2,7 @@
 mod engine;
 mod expand;
 mod lazy;
-mod power;
+mod navigation;
 mod protected;
 mod reader;
 mod vector;
@@ -55,8 +55,7 @@ unsafe fn entry() {
     let mut args = std::env::args().skip(1);
     let mut file = args.next();
     let mut dpi = 96;
-    let explicit = file.as_deref() == Some("-r");
-    if explicit {
+    if file.as_deref() == Some("-r") {
         dpi = args
             .next()
             .and_then(|x| x.parse::<i32>().ok())
@@ -78,7 +77,7 @@ unsafe fn entry() {
         ]);
         std::process::exit(1)
     }
-    let result = unsafe { run(&mut pdf, total, dpi, &path, explicit) };
+    let result = unsafe { run(&mut pdf, total, dpi, &path) };
     unsafe { finish() };
     if let Err(msg) = result {
         dialog(&["--error", msg]);
@@ -90,7 +89,6 @@ unsafe fn run(
     total: i32,
     mut dpi: i32,
     path: &str,
-    explicit: bool,
 ) -> Result<(), &'static str> {
     let (mut ww, mut wh) = (1000, 800);
     let (mut n, mut loaded, mut x, mut y) = (0, -1, 0i32, 0i32);
@@ -98,9 +96,8 @@ unsafe fn run(
     let mut buf = Vec::<u32>::new();
     let mut last: Option<((i32, f32, i32, i32, i32), i32, i32, i32)> = None;
     let mut term = String::new();
-    let mut policy = power::Policy::new();
-    let mut auto_fit = !explicit;
-    let mut fit = auto_fit && policy.eco;
+    let mut navigation = navigation::Navigation::default();
+    let mut fit = false;
     let mut hit: Option<[f32; 2]> = None;
     loop {
         if loaded != n {
@@ -171,7 +168,7 @@ unsafe fn run(
             let title = update_title.then(|| {
                 CString::new(format!(
                     "NitroPDF Ultra Lite 1.0.0 [{}]  |  {} / {}  |  {} dpi  |  F1 ajuda  |  {}",
-                    if policy.eco { "Rust Eco" } else { pdf.mode() },
+                    pdf.mode(),
                     n + 1,
                     total,
                     roundf(s * 72.) as i32,
@@ -195,15 +192,6 @@ unsafe fn run(
         }
         last = Some((key, y, ww, wh));
         let k = event(&mut ww, &mut wh);
-        if policy.update() {
-            if auto_fit {
-                fit = policy.eco
-            }
-            last = None;
-        }
-        if matches!(k, 43 | 61 | 45 | 100104 | 100105 | 48 | 102) {
-            auto_fit = false
-        }
         if k == 2 {
             last = None;
         }
@@ -216,26 +204,28 @@ unsafe fn run(
                 last = None;
             }
             65472 => pdf.save(),
-            110 | 32 | 65366 | 100009 => n = n.saturating_add(policy.batch(k, 64)).min(total - 1),
-            112 | 65365 | 100008 => n = (n - policy.batch(k, 64)).max(0),
+            110 | 32 | 65366 | 100009 => {
+                n = n.saturating_add(navigation.batch(k, 64)).min(total - 1)
+            }
+            112 | 65365 | 100008 => n = (n - navigation.batch(k, 64)).max(0),
             65360 => n = 0,
             65367 => n = total - 1,
             65362 | 100004 => {
                 if y == 0 {
                     n = (n - 1).max(0)
                 } else {
-                    y -= 96 * policy.batch(k, 1 + (y - 1) / 96)
+                    y -= 96 * navigation.batch(k, 1 + (y - 1) / 96)
                 }
             }
             65364 | 100005 => {
                 if y + h >= ph {
                     n = (n + 1).min(total - 1)
                 } else {
-                    y += 96 * policy.batch(k, 1 + (ph - h - y - 1) / 96)
+                    y += 96 * navigation.batch(k, 1 + (ph - h - y - 1) / 96)
                 }
             }
-            65361 | 100006 => x -= 120 * policy.batch(k, 64),
-            65363 | 100007 => x += 120 * policy.batch(k, 64),
+            65361 | 100006 => x -= 120 * navigation.batch(k, 64),
+            65363 | 100007 => x += 120 * navigation.batch(k, 64),
             43 | 61 | 45 | 100104 | 100105 | 48 => {
                 dpi = if k == 48 {
                     96
@@ -285,7 +275,7 @@ unsafe fn run(
                 }
             }
             65470 => {
-                dialog(&["--msgbox","N / P ou PgDown / PgUp   •   mudar página\nSetas ou roda   •   rolar\n+ / − ou Ctrl + roda   •   zoom\nC   •   alternar cinza e cores\nF   •   ajustar à janela      0   •   96 dpi\nG   •   ir à página      Home / End   •   início / fim\n/   •   pesquisar      R   •   próxima página com resultado\nEco automático na bateria. Zoom manual tem prioridade.\nF2 editar campos   •   F3 salvar cópia\nQ ou Esc   •   sair"]);
+                dialog(&["--msgbox","N / P ou PgDown / PgUp   •   mudar página\nSetas ou roda   •   rolar\n+ / − ou Ctrl + roda   •   zoom\nC   •   alternar cinza e cores\nF   •   ajustar à janela      0   •   96 dpi\nG   •   ir à página      Home / End   •   início / fim\n/   •   pesquisar      R   •   próxima página com resultado\nF2 editar campos   •   F3 salvar cópia\nQ ou Esc   •   sair"]);
             }
             _ => {}
         }

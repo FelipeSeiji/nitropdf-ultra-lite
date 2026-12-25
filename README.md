@@ -1,6 +1,6 @@
 # NitroPDF Ultra Lite 1.0.0
 
-Leitor de PDF ultraleve para Linux em Rust, com busca, modo Eco e preenchimento de formulários simples. Funciona com X11 ou XWayland e dispensa Cairo, QPDF, Poppler e MuPDF.
+Leitor de PDF ultraleve para Linux em Rust, com busca e preenchimento de formulários simples. Funciona com X11 ou XWayland e dispensa Cairo, QPDF, Poppler e MuPDF.
 
 [Baixar a versão 1.0.0 para Linux x86-64](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/tag/1.0.0) · [Licença AGPL](LICENSE)
 
@@ -35,13 +35,11 @@ Em Debian 13 x86-64 com X11 ou XWayland, execute `./nitropdf arquivo.pdf`. Para 
 
 F2 apresenta os campos compatíveis em sequência. Cancele para pular um campo. Use 1 ou 0 nas caixas de seleção. A versão grava cópias com nome novo e não sobrescreve o original. Confira os campos em outro leitor antes de usar um formulário preenchido. Não use a edição em documentos assinados.
 
-## Economia de energia e navegação na 1.0.0
+## Navegação
 
-Ao detectar uma bateria em descarga no Linux, o leitor mostra Rust Eco no título e inicia com a página ajustada à janela. Use 0 para voltar a 96 dpi, F para alternar o ajuste ou -r para definir a resolução na abertura. A escolha manual de zoom tem prioridade até fechar o PDF. O modo muda ao receber eventos, com verificações espaçadas por pelo menos três segundos. Em repouso o leitor espera pelo X11 sem consultar a bateria periodicamente.
+O leitor inicia em 96 dpi. Pressione F para ajustar a página à janela ou 0 para restaurar o zoom padrão. Use `-r` para escolher a resolução de abertura.
 
-Para forçar o modo use `NITRO_ECO=1 ./nitropdf arquivo.pdf`. Para desativá-lo use `NITRO_ECO=0 ./nitropdf arquivo.pdf`. Não há alteração no perfil de energia do sistema.
-
-O leitor agrupa entradas consecutivas iguais, com até 64 comandos por lote. A espera inicial é de até 4 ms ou 10 ms em Eco. Em sequências rápidas o orçamento por lote sobe para até 24 ms ou 48 ms em Eco. Uma tecla diferente encerra o lote. A rolagem recalcula as faixas expostas e respeita a borda entre páginas. A imagem final usa a mesma qualidade de uma navegação isolada.
+O leitor agrupa entradas consecutivas iguais, com até 64 comandos por lote. A espera inicial é de até 4 ms. Em sequências rápidas o orçamento por lote sobe para até 24 ms. Uma tecla diferente encerra o lote. A rolagem recalcula as faixas expostas e respeita a borda entre páginas. A imagem final usa a mesma qualidade de uma navegação isolada.
 
 O preenchimento direto em Rust atende retângulos opacos alinhados à grade de pixels, sem máscaras, recortes ou modos especiais. O restante segue pelo tiny-skia. O leitor descarta imagens fora da janela antes de decodificá-las. JPEGs usam a escala de decodificação mais próxima que cobre a resolução de exibição, até 1/8 da dimensão original. A redução pode alterar detalhes finos. Flate simples segue por linhas.
 
