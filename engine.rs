@@ -183,6 +183,48 @@ struct Canvas<'a> {
     y: f32,
     s: f32,
 }
+// Image rows are sampled in ascending order, including during partial redraws.
+enum MaskRows<'a> {
+    Plain(std::borrow::Cow<'a, [u8]>),
+    Flate {
+        decoder: Box<flate2::read::ZlibDecoder<&'a [u8]>>,
+        row: Vec<u8>,
+        next: usize,
+    },
+}
+
+impl<'a> MaskRows<'a> {
+    fn new(st: &'a lopdf::Stream, w: usize, h: usize) -> Option<Self> {
+        let filters = st.filters().unwrap_or_default();
+        if filters.as_slice() == [b"FlateDecode".as_slice()] && !st.dict.has(b"DecodeParms") {
+            return Some(Self::Flate {
+                decoder: Box::new(flate2::read::ZlibDecoder::new(st.content.as_slice())),
+                row: vec![0; w],
+                next: 0,
+            });
+        }
+        let data = if filters.is_empty() {
+            std::borrow::Cow::Borrowed(st.content.as_slice())
+        } else {
+            std::borrow::Cow::Owned(st.get_plain_content().ok()?)
+        };
+        (data.len() == w * h).then_some(Self::Plain(data))
+    }
+
+    fn line(&mut self, y: usize, w: usize) -> Option<&[u8]> {
+        match self {
+            Self::Plain(data) => data.get(y * w..(y + 1) * w),
+            Self::Flate { decoder, row, next } => {
+                while *next <= y {
+                    decoder.read_exact(row).ok()?;
+                    *next += 1;
+                }
+                Some(row)
+            }
+        }
+    }
+}
+
 impl Canvas<'_> {
     fn point(&self, a: f32, b: f32) -> (f32, f32) {
         (a * self.s - self.x, self.y - b * self.s)
@@ -345,7 +387,7 @@ impl Canvas<'_> {
             b"" => input,
             _ => return None,
         };
-        let mask = if let Some(o) = get(doc, d, b"SMask") {
+        let mut mask = if let Some(o) = get(doc, d, b"SMask") {
             let st = o.as_stream().ok()?;
             let mw = num(get(doc, &st.dict, b"Width")?)? as usize;
             let mh = num(get(doc, &st.dict, b"Height")?)? as usize;
@@ -357,11 +399,7 @@ impl Canvas<'_> {
             {
                 return None;
             }
-            let data = st.get_plain_content().ok()?;
-            if data.len() != mw * mh {
-                return None;
-            }
-            Some((mw, mh, data))
+            Some((mw, mh, MaskRows::new(st, mw, mh)?))
         } else {
             None
         };
@@ -383,14 +421,18 @@ impl Canvas<'_> {
                 read += 1
             }
             let line = &mut self.out[j * self.w..(j + 1) * self.w];
+            let alpha = match &mut mask {
+                Some((mw, mh, rows)) => Some(rows.line(k as usize * *mh / ih, *mw)?),
+                None => None,
+            };
             for &(i, z) in &cols {
                 let rgb = if channels == 1 {
                     row[z] as u32 * 0x10101
                 } else {
                     u32::from_be_bytes([0, row[z], row[z + 1], row[z + 2]])
                 };
-                if let Some((mw, mh, data)) = &mask {
-                    let a = data[(k as usize * mh / ih) * mw + (z / channels) * mw / iw] as u32;
+                if let Some(data) = alpha {
+                    let a = data[(z / channels) * data.len() / iw] as u32;
                     let mut blend = 0;
                     for shift in [0, 8, 16] {
                         blend |= ((((rgb >> shift) & 255) * a
@@ -409,8 +451,8 @@ impl Canvas<'_> {
     }
 }
 #[derive(Clone, Default)]
-struct State {
-    font: Vec<u8>,
+struct State<'a> {
+    font: &'a [u8],
     size: f32,
     sx: f32,
     sy: f32,
@@ -655,7 +697,7 @@ impl Pdf {
                     g.lx = 0.;
                 }
                 "Tf" => {
-                    g.font = args.first()?.as_name().ok()?.to_vec();
+                    g.font = args.first()?.as_name().ok()?;
                     g.size = v(1)?;
                 }
                 "Td" | "TD" => {
@@ -685,7 +727,7 @@ impl Pdf {
                         g.tx = g.lx;
                         g.ty -= g.sy * g.leading;
                     }
-                    let font = self.fonts.get(&g.font)?;
+                    let font = self.fonts.get(g.font)?;
                     let items = if op.operator == "TJ" {
                         args.first()?.as_array().ok()?
                     } else {
@@ -835,5 +877,56 @@ impl Pdf {
         }
         drop(layer);
         paths.set_mask(&values, cv.w as i32, cv.h as i32, lum)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{dictionary, Stream};
+    use std::io::Write;
+
+    fn render(compressed: bool, offset: usize, height: usize) -> Vec<u32> {
+        let mut doc = Doc::new();
+        let mut mask = Stream::new(dictionary! {
+            "Width" => 3, "Height" => 2, "BitsPerComponent" => 8,
+        }, vec![0, 128, 255, 255, 128, 0]);
+        if compressed {
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+            encoder.write_all(&mask.content).unwrap();
+            mask.set_content(encoder.finish().unwrap());
+            mask.dict.set("Filter", "FlateDecode");
+        }
+        let id = doc.add_object(mask);
+        let image = Stream::new(dictionary! {
+            "Width" => 6, "Height" => 4, "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceGray", "SMask" => id,
+        }, vec![0; 24]);
+        let mut out = vec![u32::MAX; 12 * height];
+        let mut cv = Canvas { out: &mut out, w: 12, h: height, x: 0., y: 8. - offset as f32, s: 1. };
+        cv.image(&doc, &image, [12., 0., 0., 8., 0., 0.], None, None).unwrap();
+        out
+    }
+
+    #[test]
+    fn scaled_mask_matches_full_page_and_scroll_strip() {
+        let expected: Vec<_> = [u32::MAX, 0xff7f7f7f, 0xff000000]
+            .into_iter().flat_map(|p| [p; 4]).collect();
+        for compressed in [false, true] {
+            let full = render(compressed, 0, 8);
+            assert_eq!(&full[..12], expected);
+            assert!(full[..48].iter().eq(full[48..].iter().rev()));
+            assert_eq!(render(compressed, 3, 3), &full[36..72]);
+        }
+    }
+
+    #[test]
+    fn truncated_mask_rejects_missing_rows() {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        encoder.write_all(&[1, 2, 3]).unwrap();
+        let st = Stream::new(dictionary! { "Filter" => "FlateDecode" }, encoder.finish().unwrap());
+        let mut rows = MaskRows::new(&st, 3, 2).unwrap();
+        assert_eq!(rows.line(0, 3).unwrap(), &[1, 2, 3]);
+        assert!(rows.line(1, 3).is_none());
     }
 }
