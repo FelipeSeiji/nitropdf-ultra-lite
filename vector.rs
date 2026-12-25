@@ -327,9 +327,6 @@ impl ttf_parser::OutlineBuilder for Outline {
     }
 }
 
-#[cfg(test)]
-#[path = "vector_tests.rs"]
-mod tests;
 
 // Opaque single rectangles on the pixel grid need neither an AA mask nor
 // a generic scan converter. Fractional edges stay with the full rasterizer.

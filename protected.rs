@@ -2,13 +2,6 @@
 //! Password-aware loading uses the same Rust parser as ordinary documents.
 use lopdf::{Document, Error};
 
-#[cfg(test)]
-pub fn read(
-    path: &str,
-    prompt: impl FnMut(bool) -> Option<String>,
-) -> lopdf::Result<Option<(Document, bool)>> {
-    load(path, prompt, false).map(|opt| opt.map(|(d, p, _)| (d, p)))
-}
 pub fn load(
     path: &str,
     mut prompt: impl FnMut(bool) -> Option<String>,

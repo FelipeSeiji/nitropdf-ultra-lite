@@ -1,4 +1,0 @@
-{} 0x2600001 "NitroPDF Ultra Lite 0.10 [Rust Eco]  |  1 / 6  |  74 dpi  |  F1 ajuda  |  vetores.pdf": ("nitropdf" "NitroPDF")  1000x800+0+0  +460+213
-{'NITRO_ECO': '0'} 0x2600001 "NitroPDF Ultra Lite 0.10 [Rust]  |  1 / 6  |  96 dpi  |  F1 ajuda  |  vetores.pdf": ("nitropdf" "NitroPDF")  1000x800+0+0  +460+213
-{'NITRO_ECO': '1', 'NITRO_NO_SHM': '1'} 0x2600001 "NitroPDF Ultra Lite 0.10 [Rust Eco]  |  1 / 6  |  74 dpi  |  F1 ajuda  |  vetores.pdf": ("nitropdf" "NitroPDF")  1000x800+0+0  +460+213
-Down x5 AE 0
