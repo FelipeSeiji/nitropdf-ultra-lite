@@ -1,125 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-mod cache;
-#[cfg(test)]
-mod checks;
-mod demand;
-mod engine;
-mod expand;
-mod external;
-mod files;
-mod lazy;
-mod links;
-mod navigation;
-mod personal;
-mod protected;
-mod reader;
-mod save;
-mod search;
-mod text;
-mod ui;
-mod vector;
-mod views;
-use std::ffi::CString;
-extern "C" {
-    fn ask(args: *const *const i8, out: *mut u8, cap: i32) -> i32;
-    fn ceilf(x: f32) -> f32;
-    fn roundf(x: f32) -> f32;
-}
-
-extern "C" {
-    fn start(count: i32) -> i32;
-    fn pixels(w: i32, h: i32, b: *mut u32) -> *mut u32;
-    fn show(
-        buf: *const u32,
-        w: i32,
-        h: i32,
-        left: i32,
-        top: i32,
-        clear: i32,
-        shift: i32,
-        title: *const i8,
-    );
-    fn event(w: *mut i32, h: *mut i32) -> i32;
-    fn finish();
-    fn ready(ms: i32) -> i32;
-    fn caption(title: *const i8);
-    fn page_labels(width: i32, height: i32, start: i32, num: i32, cols: i32, rows: i32);
-    fn progress_bar(width: i32, height: i32, page: i32, count: i32);
-
-}
-fn dialog(args: &[&str]) -> Option<String> {
-    dialog_raw(args).filter(|s| !s.is_empty())
-}
-fn dialog_raw(args: &[&str]) -> Option<String> {
-    let all: Vec<_> = core::iter::once("kdialog")
-        .chain(args.iter().copied())
-        .map(|a| CString::new(a.replace('\0', "�")).unwrap())
-        .collect();
-    let mut av: Vec<_> = all.iter().map(|v| v.as_ptr()).collect();
-    av.push(core::ptr::null());
-    let mut bytes = [0u8; 8192];
-    let n = unsafe { ask(av.as_ptr(), bytes.as_mut_ptr(), 8192) };
-    if n < 0 {
-        return None;
-    }
-    let text = core::str::from_utf8(&bytes[..n as usize])
-        .ok()?
-        .trim_end_matches('\n');
-    Some(text.to_string())
-}
-fn main() {
-    unsafe { entry() }
-}
-unsafe fn entry() {
-    let mut args = std::env::args().skip(1);
-    let mut file = args.next();
-    let compat = file.as_deref() == Some("--compat");
-    if compat {
-        file = args.next();
-    }
-    let mut dpi = 96;
-    if file.as_deref() == Some("-r") {
-        dpi = args
-            .next()
-            .and_then(|x| x.parse::<i32>().ok())
-            .unwrap_or(96)
-            .clamp(24, 768);
-        file = args.next();
-    }
-    let Some(path) = file.or_else(|| dialog(&["--getopenfilename", ".", "*.pdf"])) else {
-        return;
-    };
-    let identity = files::Identity::read(&path).ok();
-    let opened = if compat {
-        reader::Reader::compatible(&path)
-    } else {
-        reader::Reader::open(&path)
-    };
-    let Some(mut pdf) = opened else {
-        return;
-    };
-    if identity.as_ref().is_none_or(|v| v.checked().is_err()) {
-        dialog(&["--error", "O arquivo mudou durante a abertura."]);
-        return;
-    }
-    pdf.original = identity;
-    pdf.force_external = !pdf.protected && std::env::var("NITRO_POPPLER").as_deref() == Ok("1");
-    let total = start(pdf.count);
-    if total < 1 {
-        dialog(&[
-            "--error",
-            "Não foi possível abrir o documento. Verifique o formato, senha e sessão X11.",
-        ]);
-        std::process::exit(1)
-    }
-    let result = unsafe { run(&mut pdf, total, dpi, &path) };
-    unsafe { finish() };
-    if let Err(msg) = result {
-        dialog(&["--error", msg]);
-        std::process::exit(1)
-    }
-}
-unsafe fn run(
+use super::*;
+use crate::commands::*;
+pub(super) unsafe fn run(
     pdf: &mut reader::Reader,
     mut total: i32,
     mut dpi: i32,
@@ -130,6 +12,7 @@ unsafe fn run(
     let mut size = [0.; 2];
     let mut buf = Vec::<u32>::new();
     let mut last: Option<((i32, f32, i32, i32, i32), i32, i32, i32)> = None;
+    watch_worker(search::fd());
     let mut search = search::Search::default();
     let mut history = if pdf.protected {
         None
@@ -174,6 +57,22 @@ unsafe fn run(
     let mut navigation = navigation::Navigation::default();
 
     let mut hit = false;
+    recent(&history, Some(path));
+    let mut back = Vec::new();
+    let mut forward = Vec::new();
+    let mut travel = false;
+    let mut thumbs = views::Boards::default();
+    let mut ocr: Option<jobs::Ocr> = None;
+    let mut progress = String::new();
+    let mut end = 0;
+    let mut recognized = 0;
+    let mut input = None::<String>;
+    let mut sepia_mode = false;
+    let mut region = 0;
+    let mut presenting = None;
+    let mut bar = false;
+    let mut tiles: cache::Cache<_, Vec<u32>> = cache::Cache::new(768 << 10);
+
     loop {
         if manual_reload || (reload && check.elapsed().as_millis() >= 750) {
             check = std::time::Instant::now();
@@ -202,6 +101,12 @@ unsafe fn run(
                         last = None;
                         board_dirty = true;
                         search = Default::default();
+                        thumbs = Default::default();
+                        ocr = None;
+                        progress.clear();
+                        back.clear();
+                        forward.clear();
+                        tiles = cache::Cache::new(768 << 10);
                         marks.clear();
                         secondary.clear();
                         extra_selection.clear();
@@ -224,6 +129,36 @@ unsafe fn run(
             }
             manual_reload = false;
         }
+        while let Some(job) = &ocr {
+            match job.poll() {
+                Ok(Some((page, res))) => {
+                    progress = format!("  |  OCR {} / {}", page + 1, end + 1);
+                    if let Some(l) = res {
+                        recognized += 1;
+                        if page == n {
+                            selection = l.text.clone();
+                            marks = l.all();
+                            marked = n;
+                            secondary.clear();
+                            extra_selection.clear();
+                            last = None
+                        }
+                        search.install(page, l)
+                    }
+                }
+                Ok(None) => break,
+                Err(()) => {
+                    ocr = None;
+                    progress = format!("  |  OCR concluído • {recognized} pág.");
+                    if recognized == 0 {
+                        dialog(&[
+                            "--error",
+                            "Sem texto reconhecido. Verifique Tesseract e o idioma.",
+                        ]);
+                    }
+                }
+            }
+        }
         if search.busy() {
             let before = search.status(total);
             if let Some(dest) = search.poll() {
@@ -242,6 +177,14 @@ unsafe fn run(
             }
         }
         if loaded != n {
+            if loaded >= 0 && !travel {
+                back.push(loaded);
+                if back.len() > 512 {
+                    back.remove(0);
+                }
+                forward.clear()
+            }
+            travel = false;
             board_dirty = true;
             refresh = true;
             extra_selection.clear();
@@ -281,8 +224,34 @@ unsafe fn run(
             refresh = false;
         }
         if board || grid {
-            if board_dirty {
-                let Some(frame) = views::board(pdf, &notes, n, ww, wh, grid, dark) else {
+            if board_dirty || thumbs.busy() {
+                let Some(frame) = thumbs.get(pdf, &notes, n, ww, wh, grid, dark) else {
+                    if thumbs.busy() {
+                        if ready(-1) != 0 {
+                            let step = if grid { 9 } else { 2 };
+                            match event(&mut ww, &mut wh) {
+                                ESC => {
+                                    board = false;
+                                    grid = false;
+                                    thumbs = Default::default();
+                                    last = None
+                                }
+                                113 | 400002 if !pdf.dirty => break,
+                                105 => {
+                                    grid = !grid;
+                                    board = false
+                                }
+                                50 => {
+                                    board = !board;
+                                    grid = false
+                                }
+                                110 | 65366 | 100005 if n + step < total => n += step,
+                                112 | 65365 | 100004 => n = (n - step).max(0),
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
                     board = false;
                     grid = false;
                     loaded = -1;
@@ -337,13 +306,15 @@ unsafe fn run(
                 board as i32,
                 search.ignore as i32,
             ]);
-            if (reload || search.busy()) && ready(50) == 0 {
+            if (reload || ocr.is_some() || search.busy())
+                && ready(if reload { 500 } else { -1 }) == 0
+            {
                 continue;
             }
             let k = event(&mut ww, &mut wh);
             let step = if grid { 9 } else { 2 };
             match k {
-                113 => {
+                113 | 400002 => {
                     if !pdf.dirty
                         || dialog(&["--inputbox", "Digite SAIR para descartar alterações."])
                             .as_deref()
@@ -451,7 +422,7 @@ unsafe fn run(
             dialog(&["--error", "Reduza o tamanho da janela para continuar."]);
             match event(&mut ww, &mut wh) {
                 65472 => pdf.save(),
-                113 | 65307 if !pdf.dirty => break,
+                113 | 400002 | 65307 if !pdf.dirty => break,
                 _ => {}
             }
             continue;
@@ -462,7 +433,7 @@ unsafe fn run(
 
         if let Some((prev, old_y, ow, oh)) = last {
             clear = ow != ww || oh != wh || prev.2 != w || prev.3 != h;
-            if !clear && prev == key {
+            if !bar && !clear && prev == key {
                 shift = (y - old_y).clamp(-h, h);
             }
         }
@@ -480,9 +451,20 @@ unsafe fn run(
             let out = std::slice::from_raw_parts_mut(ptr, needed);
             let first = (ph - y - row).min(rows).max(0) as usize * w as usize;
             let (page, tail) = out.split_at_mut(first);
-            let mut ok = page.is_empty() || pdf.paint(page, w, x, y + row, s).is_some();
+            let tk = (n, pdf.turn, s.to_bits(), w, x, y + row, page.len());
+            let mut ok = true;
+            if !page.is_empty() {
+                if let Some(v) = tiles.get(&tk) {
+                    page.copy_from_slice(&v)
+                } else {
+                    ok = pdf.paint(page, w, x, y + row, s).is_some();
+                    if ok && rows <= 128 && page.len() <= 524288 {
+                        tiles.insert(tk, std::rc::Rc::new(page.to_vec()), page.len() * 4)
+                    }
+                }
+            }
             if ok {
-                ui::overlay(page, w, x, y + row, s, pdf, &notes.page(n), false, dark);
+                ui::overlay(page, w, x, y + row, s, pdf, notes.page(n), false, dark);
                 ui::tint(page, w, x, y + row, s, pdf, &secondary, 0xffde69, false);
                 ui::tint(
                     page,
@@ -515,17 +497,7 @@ unsafe fn run(
                         let part = &mut tail[start..end];
                         part.fill(u32::MAX);
                         if pdf.paint(part, w, x, offset, s).is_some() {
-                            ui::overlay(
-                                part,
-                                w,
-                                x,
-                                offset,
-                                s,
-                                pdf,
-                                &notes.page(n + 1),
-                                false,
-                                dark,
-                            );
+                            ui::overlay(part, w, x, offset, s, pdf, notes.page(n + 1), false, dark);
                             let (active, other) = search.marks(pdf, n + 1);
                             ui::overlay(part, w, x, offset, s, pdf, &other, false, false);
                             ui::overlay(part, w, x, offset, s, pdf, &active, false, false);
@@ -545,6 +517,9 @@ unsafe fn run(
                     break;
                 }
                 continue;
+            }
+            if sepia_mode {
+                commands::sepia(out)
             }
             show(
                 ptr,
@@ -580,7 +555,7 @@ unsafe fn run(
             search.ignore as i32,
         ]);
         let count = notes.count(n);
-        let title = format!(
+        let mut title = format!(
             "NitroPDF Ultra Lite {} [{}]  |  {} / {}  |  {} dpi{}{}{}{}{}  |  F1 ajuda  |  {}",
             env!("CARGO_PKG_VERSION"),
             pdf.mode(),
@@ -602,6 +577,16 @@ unsafe fn run(
             if pdf.dirty { "  |  *" } else { "" },
             path.rsplit('/').next().unwrap()
         );
+        title += &progress;
+        if let Some(v) = &input {
+            title = format!("Busca [{v}]  |  {title}")
+        }
+        if region != 0 {
+            title = format!("Arraste a região • Esc cancela  |  {title}")
+        }
+        if bar {
+            toolbar()
+        }
         if title != last_caption {
             caption(CString::new(title.as_str()).unwrap().as_ptr());
             last_caption = title;
@@ -611,10 +596,75 @@ unsafe fn run(
         }
 
         last = Some((key, y, ww, wh));
-        if (search.busy() || reload) && ready(if search.busy() { 20 } else { 500 }) == 0 {
+        if (ocr.is_some() || search.busy() || reload) && ready(if reload { 500 } else { -1 }) == 0 {
             continue;
         }
-        let k = event(&mut ww, &mut wh);
+        let mut k = event(&mut ww, &mut wh);
+        if k == 400002 {
+            input = None;
+            k = 113;
+        }
+        if k == DROP {
+            input = None
+        }
+        if let Some(v) = input.as_mut() {
+            match k {
+                ESC => {
+                    let changed = !v.is_empty();
+                    input = None;
+                    if changed {
+                        search.reset();
+                        marks.clear();
+                        secondary.clear();
+                        last = None;
+                    }
+                    continue;
+                }
+                65293 => {
+                    input = None;
+                    continue;
+                }
+                65288 => {
+                    v.pop();
+                }
+                32..=126 | 160..=255 => v.push(char::from_u32(k as u32).unwrap()),
+                1 | 2 => {}
+                _ => continue,
+            }
+            if k > 3 {
+                if v.len() > 1024 {
+                    v.pop();
+                    continue;
+                }
+                search.live = true;
+                search.query(pdf, n, v.clone());
+                selection.clear();
+                extra_selection.clear();
+                secondary.clear();
+                marks.clear();
+                last = None;
+                continue;
+            }
+        }
+        if bar && k == 100001 {
+            let [xx, yy] = ui::pointer();
+            if yy < 28 {
+                k = *[OPEN, LIVE, 112, 110, 45, 43, 102, 105, 106, EXPORT]
+                    .get((xx / 72) as usize)
+                    .unwrap_or(&0)
+            }
+        }
+        if k == MENU {
+            k = menu()
+        }
+        if presenting.is_some() {
+            k = match k {
+                100001 | 65363 | 65364 => 110,
+                65361 | 65362 => 112,
+                ESC => PRESENT,
+                _ => k,
+            }
+        }
         if matches!(
             k,
             110 | 112 | 32 | 65360..=65367 | 100004 | 100005 | 103 | 98
@@ -626,6 +676,70 @@ unsafe fn run(
             last = None;
         }
         match k {
+            OPEN => open(dialog(&["--getopenfilename", ".", "*.pdf"])),
+            DROP => open(
+                std::ffi::CStr::from_ptr(dropped())
+                    .to_str()
+                    .ok()
+                    .map(String::from),
+            ),
+            RECENT => open(recent(&history, None)),
+            LIVE => input = Some(String::new()),
+            UNDO | REDO => {
+                notes.undo(k == REDO);
+                last = None;
+                thumbs = Default::default()
+            }
+            EXPORT | IMPORT => {
+                if let Err(e) = export::run(pdf, &mut notes, k == IMPORT, n) {
+                    dialog(&["--error", &e.to_string()]);
+                }
+                thumbs = Default::default();
+                last = None
+            }
+            TOOLBAR => {
+                bar = !bar;
+                last = None
+            }
+            PRESENT => {
+                if let Some((a, b, c, d)) = presenting.take() {
+                    fit = a;
+                    width = b;
+                    continuous = c;
+                    bar = d
+                } else {
+                    presenting = Some((fit, width, continuous, bar));
+                    fit = true;
+                    width = false;
+                    continuous = false;
+                    bar = false
+                }
+                ui::fullscreen();
+                last = None
+            }
+            83 => {
+                sepia_mode = !sepia_mode;
+                last = None
+            }
+            91 | 93 => {
+                let (src, dst) = if k == 91 {
+                    (&mut back, &mut forward)
+                } else {
+                    (&mut forward, &mut back)
+                };
+                if let Some(p) = src.pop() {
+                    dst.push(n);
+                    n = p;
+                    travel = true;
+                    search.manual()
+                }
+            }
+            122 | 88 if k == 122 || !pdf.protected => region = k,
+            ESC if region != 0 => region = 0,
+            ESC if ocr.is_some() => {
+                ocr = None;
+                progress.clear()
+            }
             65480 => ui::fullscreen(),
             65474 => manual_reload = true,
             108 => reload = !reload,
@@ -645,6 +759,7 @@ unsafe fn run(
                     dialog(&["--msgbox", "Destaque uma página por vez."]);
                     continue;
                 }
+                thumbs = Default::default();
                 notes.add(n, k, &selection, &marks);
                 if k == 104 {
                     selection.clear();
@@ -653,35 +768,39 @@ unsafe fn run(
                 last = None;
             }
             106 => {
+                thumbs = Default::default();
                 if let Some(i) = notes.menu().filter(|i| (0..total).contains(i)) {
                     n = i;
                     y = 0;
                 }
                 last = None;
             }
-            111 => {
+            111 | 79 => {
                 if pdf.protected {
                     dialog(&["--msgbox", "OCR indisponível em documentos protegidos."]);
                     continue;
                 }
-                extra_selection.clear();
-                if let Some(l) = external::ocr(pdf) {
-                    selection = l.text.clone();
-                    marks = l.all();
-                    marked = n;
-                    secondary.clear();
-                    search.install(n, l);
-                    last = None;
-                    dialog(&[
-                        "--msgbox",
-                        "Texto reconhecido nesta página. Ctrl+C copia e / pesquisa.",
-                    ]);
-                } else {
-                    dialog(&[
-                        "--error",
-                        "Sem texto reconhecido. Verifique Tesseract e o idioma NITRO_OCR_LANG.",
-                    ]);
+                let mut lang = std::env::var("NITRO_OCR_LANG").unwrap_or_else(|_| "por".into());
+                end = n;
+                if k == 79 {
+                    let Some(v) = dialog(&[
+                        "--inputbox",
+                        "Última página para OCR a partir da atual",
+                        &total.to_string(),
+                    ])
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .filter(|p| *p > n && *p <= total) else {
+                        continue;
+                    };
+                    end = v - 1;
+                    let Some(v) = dialog(&["--inputbox", "Idioma do Tesseract", &lang]) else {
+                        continue;
+                    };
+                    lang = v
                 }
+                recognized = 0;
+                ocr = Some(jobs::scan(pdf, n, end, lang, None));
+                progress = "  |  OCR…".into();
             }
             117 => {
                 extra_selection.clear();
@@ -740,6 +859,25 @@ unsafe fn run(
             200001 | 200004 => {
                 let Some(a) = drag.take() else { continue };
                 let b = ui::pointer();
+                if region != 0 {
+                    let mode = region;
+                    let (dx, dy) = (a[0].abs_diff(b[0]), a[1].abs_diff(b[1]));
+                    if dx < 4 || dy < 4 {
+                        region = 0;
+                        continue;
+                    }
+                    if mode == 122 {
+                        region = 0;
+                        dpi = (72. * s * (ww as f32 / dx as f32).min(wh as f32 / dy as f32))
+                            .clamp(24., 768.) as i32;
+                        let ratio = dpi as f32 / (72. * s);
+                        x = (((a[0] + b[0] - ww + w) / 2 + x) as f32 * ratio) as i32 - ww / 2;
+                        y = (((a[1] + b[1] - wh + h) / 2 + y) as f32 * ratio) as i32 - wh / 2;
+                        fit = false;
+                        width = false;
+                        continue;
+                    }
+                }
                 let pos = |[mx, my]: [i32; 2]| {
                     text::rotate(
                         [
@@ -754,6 +892,20 @@ unsafe fn run(
                 selection.clear();
                 last = None;
                 extra_selection.clear();
+                if region == 88 {
+                    region = 0;
+                    end = n;
+                    recognized = 0;
+                    ocr = Some(jobs::scan(
+                        pdf,
+                        n,
+                        n,
+                        std::env::var("NITRO_OCR_LANG").unwrap_or_else(|_| "por".into()),
+                        Some(text::bounds(pos(a), pos(b))),
+                    ));
+                    progress = "  |  OCR…".into();
+                    continue;
+                }
                 let top = (wh - h) / 2;
                 if split && (a[1] + y - top >= ph + 8) != (b[1] + y - top >= ph + 8) {
                     let (first, lastpt) = if a[1] < b[1] { (a, b) } else { (b, a) };
@@ -816,11 +968,13 @@ unsafe fn run(
                 last = None;
             }
 
-            113 | 65307 => {
+            113 | 400002 | 65307 => {
                 if !pdf.dirty||dialog(&["--inputbox","Alterações não salvas. Digite SAIR para descartar ou cancele e pressione F3."]).as_deref()==Some("SAIR"){break}
             }
             65471 => {
                 pdf.edit();
+                tiles = cache::Cache::new(768 << 10);
+                thumbs = Default::default();
                 last = None;
             }
             65472 => pdf.save(),
@@ -887,7 +1041,9 @@ unsafe fn run(
             }
             47 | 114 | 82 => {
                 if k == 47 || search.term.is_empty() {
-                    search.start(pdf, n);
+                    if !search.start(pdf, n) {
+                        continue;
+                    }
                     marks.clear();
                     secondary.clear();
                     selection.clear();
@@ -914,6 +1070,10 @@ Arrastar • selecionar    Duplo clique • palavra    Ctrl+A • página
 Ctrl+C • copiar    O • OCR opcional    Ctrl+P • imprimir
 M • marcador    H • destacar    A • nota    J • itens pessoais
 F2 • editar    F3 • salvar cópia    F5 • recarregar    L • recarga automática
+Ctrl+O • abrir    Ctrl+R • recentes    Ctrl+F • busca ao digitar
+Ctrl+Z / Y • desfazer / refazer notas    Ctrl+E / I • exportar / importar
+Ctrl+B • barra    F9 • apresentação    S • sépia    [ / ] • histórico
+Z • zoom de região    X • OCR de região    Shift+O • OCR em lote
 Esc • cancelar ou sair    Q • sair",
                 ]);
             }
@@ -925,7 +1085,7 @@ Esc • cancelar ou sair    Q • sair",
     }
     Ok(())
 }
-fn valid_size(size: [f32; 2]) -> bool {
+pub(crate) fn valid_size(size: [f32; 2]) -> bool {
     size.iter()
         .all(|a| a.is_finite() && *a > 0. && *a <= 10000000.)
 }
@@ -1000,7 +1160,14 @@ fn recover(pdf: &mut reader::Reader, path: &str, n: &mut i32, prev: i32, total: 
     }
 }
 
-fn zoom_anchor(scroll: i32, pointer: i32, window: i32, old: i32, new: i32, ratio: f32) -> i32 {
+pub(crate) fn zoom_anchor(
+    scroll: i32,
+    pointer: i32,
+    window: i32,
+    old: i32,
+    new: i32,
+    ratio: f32,
+) -> i32 {
     (((scroll + pointer - (window - old) / 2) as f32 * ratio).round() as i32)
         .saturating_sub(pointer - (window - new) / 2)
 }

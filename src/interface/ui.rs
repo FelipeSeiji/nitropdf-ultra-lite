@@ -17,8 +17,8 @@ pub fn pointer() -> [i32; 2] {
     [x, y]
 }
 pub fn copy(text: &str) {
-    if text.len() > 240000 {
-        dialog(&["--error", "Selecione um trecho menor que 240 kB."]);
+    if text.len() > 8 << 20 {
+        dialog(&["--error", "Selecione um trecho menor que 8 MiB."]);
         return;
     }
     if !text.is_empty() {
@@ -48,7 +48,23 @@ pub fn history(path: &str) -> Option<PathBuf> {
         .mode(0o700)
         .create(&dir)
         .ok()?;
-    Some(dir.join(format!("{:016x}", key.finish())))
+    use std::os::unix::fs::MetadataExt;
+    let old = dir.join(format!("{:016x}", key.finish()));
+    if let Ok(birth) = meta.created() {
+        let mut stable = DefaultHasher::new();
+        (meta.dev(), meta.ino(), birth).hash(&mut stable);
+        let p = dir.join(format!("{:016x}", stable.finish()));
+        for (from, to) in [
+            (&old, &p),
+            (&old.with_extension("notes"), &p.with_extension("notes")),
+        ] {
+            if from.exists() {
+                let _ = std::fs::hard_link(from, to);
+            }
+        }
+        return Some(p);
+    }
+    Some(old)
 }
 pub fn read_pos(path: &Option<PathBuf>, total: i32) -> Option<[i32; 10]> {
     let text = std::fs::read_to_string(path.as_ref()?).ok()?;

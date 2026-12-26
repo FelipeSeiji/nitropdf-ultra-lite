@@ -112,15 +112,44 @@ pub fn layout(file: &Identity, n: i32) -> Option<Layout> {
     l.columns();
     Some(l)
 }
-pub fn ocr(pdf: &crate::reader::Reader) -> Option<Layout> {
+pub fn ocr(
+    pdf: &crate::reader::Reader,
+    lang: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    region: Option<[f32; 4]>,
+) -> Option<Layout> {
     use std::io::Write;
     use std::process::Stdio;
     let [a, b] = pdf.dim;
+    let [left, top, right, bottom] = region.unwrap_or([0., 0., a, b]);
+    let (left, top) = (left.max(0.), top.max(0.));
+    let (a, b) = (right.min(a) - left, bottom.min(b) - top);
+    if !(a > 0. && b > 0.) {
+        return None;
+    }
     let s = (3000. / a.max(b)).min(3.);
     let (w, h) = ((a * s).ceil() as usize, (b * s).ceil() as usize);
-    let mut pixels = vec![u32::MAX; w * h];
-    pdf.raw(&mut pixels, w as i32, 0, 0, s)?;
-    let lang = std::env::var("NITRO_OCR_LANG").unwrap_or_else(|_| "por".into());
+    let mut gray = Vec::with_capacity(w * h);
+    let mut pixels = vec![u32::MAX; w * 96];
+    for y in (0..h).step_by(96) {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let band = &mut pixels[..w * (h - y).min(96)];
+        band.fill(u32::MAX);
+        pdf.raw(
+            band,
+            w as i32,
+            (left * s) as i32,
+            (top * s) as i32 + y as i32,
+            s,
+        )?;
+        gray.extend(
+            band.iter().map(|p| {
+                (((p >> 16 & 255) * 77 + (p >> 8 & 255) * 150 + (p & 255) * 29) >> 8) as u8
+            }),
+        );
+    }
     if !lang
         .chars()
         .all(|c| c.is_ascii_alphabetic() || c == '+' || c == '_')
@@ -136,26 +165,39 @@ pub fn ocr(pdf: &crate::reader::Reader) -> Option<Layout> {
     let mut input = child.stdin.take()?;
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
         write!(input, "P5\n{w} {h}\n255\n")?;
-        let gray = pixels
-            .iter()
-            .map(|p| (((p >> 16 & 255) * 77 + (p >> 8 & 255) * 150 + (p & 255) * 29) >> 8) as u8)
-            .collect::<Vec<_>>();
         input.write_all(&gray)
     });
-    let result = child.wait_with_output().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut data = vec![];
+        stdout.read_to_end(&mut data).map(|_| data)
+    });
+    let status = loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if let Some(v) = child.try_wait().ok()? {
+            break v;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
     writer.join().ok()?.ok()?;
-    if !result.status.success() {
+    if !status.success() {
         return None;
     }
+    let data = reader.join().ok()?.ok()?;
     let mut l = Layout::default();
-    for line in std::str::from_utf8(&result.stdout)
+    for line in std::str::from_utf8(&data)
         .ok()?
         .lines()
         .filter(|l| l.starts_with("5\t"))
     {
         let f = line.splitn(12, '\t').collect::<Vec<_>>();
         let num = |i: usize| Some(f.get(i)?.parse::<f32>().ok()? / s);
-        let (x, y) = (num(6)?, num(7)?);
+        let (x, y) = (left + num(6)?, top + num(7)?);
         l.word_box(f.get(11)?, [x, y, x + num(8)?, y + num(9)?]);
     }
     (!l.text.is_empty()).then_some(l)

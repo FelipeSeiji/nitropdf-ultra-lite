@@ -221,7 +221,7 @@ impl Reader {
             }
         }
     }
-    fn from_pdf(pdf: Pdf) -> Self {
+    pub(crate) fn from_pdf(pdf: Pdf) -> Self {
         Self {
             source: None,
             external: false,
@@ -390,7 +390,7 @@ impl Reader {
         if self.source.as_ref().is_some_and(|s| !s.valid()) {
             return None;
         }
-        let doc = &mut self.pdf.doc;
+        let doc = std::sync::Arc::make_mut(&mut self.pdf.doc);
         let original = [f.widget, f.field].map(|id| (id, doc.objects.get(&id).cloned()));
         let val = if let Some(on) = f.button {
             let state = match value {
@@ -509,10 +509,14 @@ impl Reader {
             return Ok(());
         }
         if let Some(index) = &self.pdf.images {
-            index.restore(&mut self.pdf.doc)?;
+            index.restore(std::sync::Arc::make_mut(&mut self.pdf.doc))?;
             self.pdf.images = None;
         }
-        crate::save::publish(path, |file| self.pdf.doc.save_to(file).map(|_| ()))?;
+        crate::save::publish(path, |file| {
+            std::sync::Arc::make_mut(&mut self.pdf.doc)
+                .save_to(file)
+                .map(|_| ())
+        })?;
         self.dirty = false;
         Ok(())
     }

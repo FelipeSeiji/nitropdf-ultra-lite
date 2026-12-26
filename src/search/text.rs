@@ -21,11 +21,11 @@ pub struct Layout {
     pub truncated: bool,
     pub text: String,
     lower: String,
-    spans: Vec<(usize, usize, Rect)>,
+    spans: Vec<(u32, u32, Rect)>,
 }
 impl Layout {
     pub fn push(&mut self, s: &str, r: Rect) {
-        if self.spans.len() >= 500000 {
+        if self.spans.len() >= 500000 || self.text.len() + s.len() > 32 << 20 {
             self.truncated = true;
             return;
         }
@@ -42,7 +42,8 @@ impl Layout {
                 self.lower.push(' ')
             }
         }
-        self.spans.push((self.text.len(), self.lower.len(), r));
+        self.spans
+            .push((self.text.len() as u32, self.lower.len() as u32, r));
         self.text.push_str(s);
         self.lower.push_str(&s.to_lowercase());
     }
@@ -52,18 +53,21 @@ impl Layout {
     pub fn bytes(&self) -> usize {
         self.text.capacity()
             + self.lower.capacity()
-            + self.spans.capacity() * std::mem::size_of::<(usize, usize, Rect)>()
+            + self.spans.capacity() * std::mem::size_of::<(u32, u32, Rect)>()
     }
     #[cfg(test)]
     pub fn find(&self, term: &str, start: usize) -> Option<(usize, Vec<Rect>)> {
         let at = start + self.lower.get(start..)?.find(term)?;
         let end = at + term.len();
-        let i = self.spans.partition_point(|v| v.1 <= at).saturating_sub(1);
+        let i = self
+            .spans
+            .partition_point(|v| v.1 as usize <= at)
+            .saturating_sub(1);
         Some((
             end,
             self.spans[i..]
                 .iter()
-                .take_while(|v| v.1 < end)
+                .take_while(|v| (v.1 as usize) < end)
                 .map(|v| v.2)
                 .collect(),
         ))
@@ -82,9 +86,14 @@ impl Layout {
         };
         let (u, v) = (nearest(a)?, nearest(b)?);
         let (i, j) = (u.min(v), u.max(v));
-        let end = self.spans.get(j + 1).map_or(self.text.len(), |v| v.0);
+        let end = self
+            .spans
+            .get(j + 1)
+            .map_or(self.text.len(), |v| v.0 as usize);
         Some((
-            self.text[self.spans[i].0..end].trim_end().to_owned(),
+            self.text[self.spans[i].0 as usize..end]
+                .trim_end()
+                .to_owned(),
             self.spans[i..=j].iter().map(|v| v.2).collect(),
         ))
     }
@@ -118,9 +127,22 @@ pub fn fold(s: &str, ignore: bool) -> String {
 }
 impl Layout {
     fn part(&self, i: usize) -> &str {
-        let a = self.spans[i].0;
-        let b = self.spans.get(i + 1).map_or(self.text.len(), |v| v.0);
+        let a = self.spans[i].0 as usize;
+        let b = self
+            .spans
+            .get(i + 1)
+            .map_or(self.text.len(), |v| v.0 as usize);
         &self.text[a..b]
+    }
+    pub fn hits(&self, term: &str, ignore: bool) -> usize {
+        let t = fold(term, ignore);
+        if t.is_empty() {
+            0
+        } else if ignore {
+            fold(&self.text, true).matches(&t).count()
+        } else {
+            self.lower.matches(&t).count()
+        }
     }
     pub fn occurrences(&self, term: &str, ignore: bool) -> Vec<Vec<Rect>> {
         let term = fold(term, ignore);
@@ -136,7 +158,13 @@ impl Layout {
             }
         }
         let src = if ignore { &folded } else { &self.lower };
-        let at = |i: usize| if ignore { offsets[i] } else { self.spans[i].1 };
+        let at = |i: usize| {
+            if ignore {
+                offsets[i]
+            } else {
+                self.spans[i].1 as usize
+            }
+        };
         src.match_indices(&term)
             .filter_map(|(a, _)| {
                 let mut lo = 0;
@@ -179,9 +207,12 @@ impl Layout {
         Some(self.range(a, b))
     }
     fn range(&self, a: usize, b: usize) -> (String, Vec<Rect>) {
-        let end = self.spans.get(b + 1).map_or(self.text.len(), |v| v.0);
+        let end = self
+            .spans
+            .get(b + 1)
+            .map_or(self.text.len(), |v| v.0 as usize);
         (
-            self.text[self.spans[a].0..end].trim_end().into(),
+            self.text[self.spans[a].0 as usize..end].trim_end().into(),
             self.spans[a..=b].iter().map(|v| v.2).collect(),
         )
     }

@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#[path = "gradient.rs"]
+mod gradient;
+#[path = "raster.rs"]
+mod raster;
 use crate::cache::Cache;
 use lopdf::{content::Content, Dictionary as Dict, Document as Doc, Object as O, ObjectId as Id};
 use std::{cell::RefCell, rc::Rc};
@@ -26,7 +30,7 @@ fn num(o: &O) -> Option<f32> {
 fn get<'a>(doc: &'a Doc, d: &'a Dict, k: &[u8]) -> Option<&'a O> {
     d.get_deref(k, doc).ok()
 }
-fn inherited<'a>(doc: &'a Doc, id: Id, key: &[u8]) -> Option<&'a O> {
+pub(crate) fn inherited<'a>(doc: &'a Doc, id: Id, key: &[u8]) -> Option<&'a O> {
     let mut d = doc.get_dictionary(id).ok()?;
     for _ in 0..64 {
         if let Some(o) = get(doc, d, key) {
@@ -169,7 +173,7 @@ impl Font {
     }
 }
 pub struct Pdf {
-    pub doc: Doc,
+    pub doc: std::sync::Arc<Doc>,
     pub images: Option<crate::lazy::Images>,
     resources: Dict,
     pub rotation: i32,
@@ -253,6 +257,10 @@ impl Canvas<'_> {
         y: f32,
         color: u32,
         metrics: bool,
+        mat: [f32; 4],
+        coverage: Option<&[u8]>,
+        alpha: f64,
+        mut clip: Option<&mut [u8]>,
     ) -> Option<f32> {
         let (px, py) = self.point(x, y);
         let scale = sz * self.s;
@@ -327,19 +335,40 @@ impl Canvas<'_> {
             return Some(m[5] as f32 / 64. / self.s);
         }
         let [l, t, w, h, stride, adv] = m;
+        let [a, b, c, d] = mat;
         let ox = (px.round() as i32).saturating_add(l);
         let oy = (py.round() as i32).saturating_sub(t);
         for j in 0..h {
-            let yy = oy.saturating_add(j) as usize;
-            if yy >= self.h {
+            let plain = mat == [1., 0., 0., 1.];
+            let row = oy.saturating_add(j) as usize;
+            if plain && row >= self.h {
                 continue;
             }
             for i in 0..w {
-                let xx = ox.saturating_add(i) as usize;
-                if xx >= self.w {
+                let (xx, yy) = if plain {
+                    (ox.saturating_add(i) as usize, row)
+                } else {
+                    let (u, v) = ((l + i) as f32, (t - j) as f32);
+                    (
+                        (px + a * u + c * v).round() as i32 as usize,
+                        (py - b * u - d * v).round() as i32 as usize,
+                    )
+                };
+                if xx >= self.w || yy >= self.h {
                     continue;
                 }
                 let a = glyph_data.1[j as usize * stride as usize + i as usize] as u32;
+                if let Some(mask) = clip.as_deref_mut() {
+                    let pixel = &mut mask[yy * self.w + xx];
+                    *pixel = (*pixel).max(a as u8)
+                }
+                let a = if alpha == 1. && coverage.is_none() {
+                    a
+                } else {
+                    (alpha.clamp(0., 1.) * a as f64) as u32
+                        * coverage.map_or(255, |v| v[yy * self.w + xx] as u32)
+                        / 255
+                };
                 let dst = &mut self.out[yy * self.w + xx];
                 if a == 0 {
                     continue;
@@ -370,10 +399,57 @@ impl Canvas<'_> {
         id: Option<Id>,
         cache: &crate::cache::Images,
         flate: &RefCell<Option<Flate>>,
+        coverage: Option<&[u8]>,
+        opacity: f64,
+        ink: u32,
     ) -> Option<()> {
         let d = &st.dict;
         let mut iw = num(get(doc, d, b"Width")?)? as usize;
         let mut ih = num(get(doc, d, b"Height")?)? as usize;
+        let stencil = get(doc, d, b"ImageMask")
+            .and_then(|v| v.as_bool().ok())
+            .unwrap_or(false);
+        let space = get(doc, d, b"ColorSpace").and_then(|v| v.as_name().ok());
+        if !matches!(space, Some(b"DeviceRGB" | b"DeviceGray"))
+            || get(doc, d, b"BitsPerComponent").and_then(num) != Some(8.)
+            || d.has(b"Decode")
+            || matches!(
+                get(doc, d, b"Filter").and_then(|v| v.as_name().ok()),
+                Some(b"JPXDecode" | b"CCITTFaxDecode")
+            )
+        {
+            let src = if let (Some(idx), Some(id)) = (index, id) {
+                if let Some(mut f) = idx.open(id).ok()? {
+                    let mut v = vec![];
+                    f.read_to_end(&mut v).ok()?;
+                    v
+                } else {
+                    st.content.clone()
+                }
+            } else {
+                st.content.clone()
+            };
+            let normalized = if stencil {
+                let mut dict = d.clone();
+                dict.set("ColorSpace", "DeviceGray");
+                dict.set("BitsPerComponent", 1);
+                raster::normalize(doc, &dict, src, iw, ih)?
+            } else {
+                raster::normalize(doc, d, src, iw, ih)?
+            };
+            return self.image(
+                doc,
+                &normalized,
+                m,
+                None,
+                None,
+                cache,
+                flate,
+                coverage,
+                opacity,
+                ink,
+            );
+        }
         let channels = match get(doc, d, b"ColorSpace")?.as_name().ok()? {
             b"DeviceRGB" => 3,
             b"DeviceGray" => 1,
@@ -443,30 +519,52 @@ impl Canvas<'_> {
                 }
             }
             b"DCTDecode" => {
-                let mut dec = jpeg_decoder::Decoder::new(input);
-                dec.set_max_decoding_buffer_size(128 << 20);
-                dec.read_info().ok()?;
-                let info = dec.info()?;
-                if (info.width as usize, info.height as usize) != (iw, ih)
-                    || info.pixel_format.pixel_bytes() != channels
-                {
+                let (ow, oh) = (iw, ih);
+                let factor = ((dw / iw as f32).max(dh / ih as f32) * 8.)
+                    .ceil()
+                    .clamp(1., 8.) as usize;
+                iw = (ow * factor).div_ceil(8);
+                ih = (oh * factor).div_ceil(8);
+                if iw * ih * channels > 128 << 20 {
                     return None;
                 }
-                let scale = (dw / iw as f32).max(dh / ih as f32).min(1.);
-                let (sw, sh) = dec
-                    .scale(
-                        (scale * iw as f32).ceil().max(1.) as u16,
-                        (scale * ih as f32).ceil().max(1.) as u16,
-                    )
-                    .ok()?;
-                iw = sw as usize;
-                ih = sh as usize;
                 let key = id.map(|i| (i, iw, ih));
                 let hit = key.and_then(|k| cache.borrow_mut().get(&k));
                 cached = if let Some(v) = hit {
                     v
                 } else {
-                    let v = std::rc::Rc::new(dec.decode().ok()?);
+                    extern "C" {
+                        fn fast_jpeg(
+                            src: *const u8,
+                            len: usize,
+                            dst: *mut u8,
+                            w: u32,
+                            h: u32,
+                            channels: u32,
+                            eighths: u32,
+                        ) -> i32;
+                    }
+                    let mut data = Vec::new();
+                    input.take((128 << 20) + 1).read_to_end(&mut data).ok()?;
+                    if data.len() > 128 << 20 {
+                        return None;
+                    }
+                    let mut pixels = vec![0u8; iw * ih * channels];
+                    if unsafe {
+                        fast_jpeg(
+                            data.as_ptr(),
+                            data.len(),
+                            pixels.as_mut_ptr(),
+                            ow as u32,
+                            oh as u32,
+                            channels as u32,
+                            factor as u32,
+                        )
+                    } == 0
+                    {
+                        return None;
+                    }
+                    let v = Rc::new(pixels);
                     if let Some(k) = key {
                         cache.borrow_mut().insert(k, v.clone(), v.capacity());
                     }
@@ -495,6 +593,14 @@ impl Canvas<'_> {
         };
         let mut row = vec![0; iw * channels];
         let mut read = 0;
+        let smooth = std::env::var("NITRO_INTERPOLATE").map_or_else(
+            |_| {
+                get(doc, d, b"Interpolate")
+                    .and_then(|v| v.as_bool().ok())
+                    .unwrap_or(false)
+            },
+            |v| v == "1",
+        );
         let cols: Vec<_> = (0..self.w)
             .filter_map(|i| {
                 let k = ((i as f32 + 0.5 - x) / (a * self.s) * iw as f32).floor();
@@ -524,14 +630,48 @@ impl Canvas<'_> {
                 Some((mw, mh, rows)) => Some(rows.line(k as usize * *mh / ih, *mw)?),
                 None => None,
             };
+            if channels == 3
+                && !stencil
+                && alpha.is_none()
+                && coverage.is_none()
+                && opacity == 1.
+                && !smooth
+            {
+                for &(i, z) in &cols {
+                    line[i] = u32::from_be_bytes([255, row[z], row[z + 1], row[z + 2]]);
+                }
+                continue;
+            }
             for &(i, z) in &cols {
                 let rgb = if channels == 1 {
                     row[z] as u32 * 0x10101
                 } else {
                     u32::from_be_bytes([0, row[z], row[z + 1], row[z + 2]])
                 };
-                if let Some(data) = alpha {
-                    let a = data[(z / channels) * data.len() / iw] as u32;
+                let rgb = if stencil {
+                    if row[z] > 127 {
+                        continue;
+                    }
+                    ink
+                } else if smooth && z + channels < iw * channels {
+                    let weight = (((i as f32 + 0.5 - x) / dw * iw as f32).fract() * 256.) as u32;
+                    let mut val = 0;
+                    for ch in 0..3 {
+                        let off = z + if channels == 1 { 0 } else { ch };
+                        val = (val << 8)
+                            | ((row[off] as u32 * (256 - weight)
+                                + row[off + channels] as u32 * weight)
+                                >> 8)
+                    }
+                    val
+                } else {
+                    rgb
+                };
+                if alpha.is_some() || coverage.is_some() || opacity != 1. {
+                    let a = alpha.map_or(255, |data| data[(z / channels) * data.len() / iw] as u32);
+                    let a = (a as f64 * opacity.clamp(0., 1.)) as u32
+                        * coverage.map_or(255, |v| v[j * self.w + i] as u32)
+                        / 255;
                     let mut blend = 0;
                     for shift in [0, 8, 16] {
                         blend |= ((((rgb >> shift) & 255) * a
@@ -553,6 +693,10 @@ impl Canvas<'_> {
 struct State<'a> {
     font: &'a [u8],
     size: f32,
+    tr: i32,
+    b: f32,
+    c: f32,
+    ly: f32,
     sx: f32,
     sy: f32,
     tx: f32,
@@ -570,6 +714,9 @@ struct State<'a> {
 }
 impl Pdf {
     pub fn from_doc(doc: Doc, protected: bool) -> Option<Self> {
+        Self::from_shared(std::sync::Arc::new(doc), protected)
+    }
+    pub fn from_shared(doc: std::sync::Arc<Doc>, protected: bool) -> Option<Self> {
         let pages: Vec<_> = doc.get_pages().into_values().collect();
         Some(Self {
             id: *pages.first()?,
@@ -653,11 +800,7 @@ impl Pdf {
                     self.opacity(arg.first()?.as_name().ok()?)?;
                 }
                 "W" | "W*" => {}
-                "Tm" => {
-                    if num(arg.get(1)?)? != 0. || num(arg.get(2)?)? != 0. {
-                        return None;
-                    }
-                }
+                "Tm" | "sh" | "cs" | "sc" | "scn" | "Tr" => {}
                 "Do" => {
                     let res = &self.resources;
                     let objs = get(doc, res, b"XObject")?.as_dict().ok()?;
@@ -665,20 +808,28 @@ impl Pdf {
                         .as_stream()
                         .ok()?
                         .dict;
-                    if d.has(b"Mask")
-                        || d.has(b"Decode")
-                        || d.has(b"ImageMask")
-                        || get(doc, d, b"Subtype")?.as_name().ok()? != b"Image"
-                        || num(get(doc, d, b"BitsPerComponent")?)? != 8.
-                        || !matches!(
-                            get(doc, d, b"ColorSpace")?.as_name().ok()?,
-                            b"DeviceRGB" | b"DeviceGray"
-                        )
-                    {
+                    if d.has(b"Mask") || get(doc, d, b"Subtype")?.as_name().ok()? != b"Image" {
                         return None;
                     }
+                    if let Some(space) = get(doc, d, b"ColorSpace") {
+                        if !matches!(
+                            space.as_name().ok(),
+                            Some(b"DeviceRGB" | b"DeviceGray" | b"DeviceCMYK")
+                        ) && space
+                            .as_array()
+                            .ok()
+                            .and_then(|a| a.first())
+                            .and_then(|o| o.as_name().ok())
+                            != Some(b"Indexed")
+                        {
+                            return None;
+                        }
+                    }
                     if let Some(f) = get(doc, d, b"Filter") {
-                        if !matches!(f.as_name().ok()?, b"FlateDecode" | b"DCTDecode") {
+                        if !matches!(
+                            f.as_name().ok()?,
+                            b"FlateDecode" | b"DCTDecode" | b"CCITTFaxDecode" | b"JPXDecode"
+                        ) {
                             return None;
                         }
                     }
@@ -748,14 +899,35 @@ impl Pdf {
         s: f32,
         mut layout: Option<&mut crate::text::Layout>,
     ) -> Option<()> {
+        let mut text_clip: Option<Vec<u8>> = None;
         let mut enc = Map::new();
+        let mut maps = Map::new();
+        if layout.is_some() {
+            if let Some(fonts) =
+                get(&self.doc, &self.resources, b"Font").and_then(|o| o.as_dict().ok())
+            {
+                for (name, obj) in fonts.iter() {
+                    let d = self.doc.dereference(obj).ok()?.1.as_dict().ok()?;
+                    if d.has(b"ToUnicode") {
+                        let mut cmap = d.clone();
+                        cmap.remove(b"Encoding");
+                        maps.insert(name.as_slice(), cmap);
+                    }
+                }
+            }
+        }
+
         if layout.is_some() {
             if let Some(fonts) =
                 get(&self.doc, &self.resources, b"Font").and_then(|o| o.as_dict().ok())
             {
                 for (name, obj) in fonts.iter() {
                     let dict = self.doc.dereference(obj).ok()?.1.as_dict().ok()?;
-                    if let Ok(e) = dict.get_font_encoding(&self.doc) {
+                    if let Ok(e) = maps
+                        .get(name.as_slice())
+                        .unwrap_or(dict)
+                        .get_font_encoding(&self.doc)
+                    {
                         enc.insert(name.as_slice(), e);
                     }
                 }
@@ -840,6 +1012,33 @@ impl Pdf {
                         b * v(4)? + d * v(5)? + f,
                     ];
                 }
+                "sh" if layout.is_none() => {
+                    let shades = get(&self.doc, &self.resources, b"Shading")?
+                        .as_dict()
+                        .ok()?;
+                    let d = get(&self.doc, shades, args.first()?.as_name().ok()?)?
+                        .as_dict()
+                        .ok()?;
+                    gradient::draw(&mut cv, &self.doc, d, g.m, paths.coverage(), g.alpha[0])?
+                }
+                "sc" | "scn" => {
+                    g.color = match args.len() {
+                        1 => (v(0)?.clamp(0., 1.) * 255.) as u32 * 0x10101,
+                        3 => u32::from_be_bytes([
+                            0,
+                            (v(0)? * 255.) as u8,
+                            (v(1)? * 255.) as u8,
+                            (v(2)? * 255.) as u8,
+                        ]),
+                        _ => return None,
+                    }
+                }
+                "Tr" => g.tr = v(0)? as i32,
+                "ET" => {
+                    if let Some(mask) = text_clip.take() {
+                        paths.clip_text(mask)?
+                    }
+                }
                 "Do" if layout.is_some() => continue,
                 "Do" => {
                     let res = &self.resources;
@@ -856,9 +1055,15 @@ impl Pdf {
                         id,
                         &self.jpeg,
                         &self.flate,
+                        paths.coverage(),
+                        g.alpha[0],
+                        g.color,
                     )?;
                 }
                 "BT" => {
+                    g.b = 0.;
+                    g.c = 0.;
+                    g.ly = 0.;
                     g.sx = 1.;
                     g.sy = 1.;
                     g.tx = 0.;
@@ -870,14 +1075,18 @@ impl Pdf {
                     g.size = v(1)?;
                 }
                 "Td" | "TD" => {
-                    g.lx += g.sx * v(0)?;
+                    g.lx += g.sx * v(0)? + g.c * v(1)?;
                     g.tx = g.lx;
-                    g.ty += g.sy * v(1)?;
+                    g.ly += g.sy * v(1)? + g.b * v(0)?;
+                    g.ty = g.ly;
                     if code == "TD" {
                         g.leading = -v(1)?;
                     }
                 }
                 "Tm" => {
+                    g.b = v(1)?;
+                    g.c = v(2)?;
+                    g.ly = v(5)?;
                     g.sx = v(0)?;
                     g.sy = v(3)?;
                     g.lx = v(4)?;
@@ -906,7 +1115,10 @@ impl Pdf {
                 "Tw" => g.word = v(0)?,
                 "T*" => {
                     g.tx = g.lx;
-                    g.ty -= g.sy * g.leading;
+                    g.ly -= g.sy * g.leading;
+                    g.lx -= g.c * g.leading;
+                    g.tx = g.lx;
+                    g.ty = g.ly;
                 }
                 "TJ" | "Tj" | "'" | "\"" => {
                     if code == "\"" {
@@ -915,7 +1127,10 @@ impl Pdf {
                     }
                     if code == "'" || code == "\"" {
                         g.tx = g.lx;
-                        g.ty -= g.sy * g.leading;
+                        g.ly -= g.sy * g.leading;
+                        g.lx -= g.c * g.leading;
+                        g.tx = g.lx;
+                        g.ty = g.ly;
                     }
                     let font = self.fonts.get(g.font)?;
                     let items = if code == "TJ" {
@@ -935,24 +1150,53 @@ impl Pdf {
                                 } else {
                                     unit[0] as u16
                                 };
-                                let scale = (g.sy * g.m[3]).abs();
+                                let [a, b, c, d, e, f] = g.m;
+                                let (ax, ay, cx, cy) = (
+                                    g.sx * a + g.b * c,
+                                    g.sx * b + g.b * d,
+                                    g.c * a + g.sy * c,
+                                    g.c * b + g.sy * d,
+                                );
+                                let scale = cx.hypot(cy);
                                 if scale < 0.00001 {
                                     continue;
                                 }
-                                let old = g.tx;
-                                g.tx += g.hscale
-                                    * g.sx
+                                let (ox, oy) = (
+                                    g.tx * a + g.ty * c + e + g.rise * cx,
+                                    g.tx * b + g.ty * d + f + g.rise * cy,
+                                );
+                                let clip = if layout.is_none() && g.tr >= 4 {
+                                    Some(
+                                        text_clip
+                                            .get_or_insert_with(|| vec![0; cv.w * cv.h])
+                                            .as_mut_slice(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                let advance = g.hscale
                                     * (cv.text(
                                         font,
                                         code,
                                         g.size * scale,
-                                        g.tx * g.m[0] + g.m[4],
-                                        (g.ty + g.rise * g.sy) * g.m[3] + g.m[5],
+                                        ox,
+                                        oy,
                                         g.color,
-                                        layout.is_some(),
+                                        layout.is_some() || g.tr == 3,
+                                        [
+                                            ax * g.hscale / scale,
+                                            ay * g.hscale / scale,
+                                            cx / scale,
+                                            cy / scale,
+                                        ],
+                                        paths.coverage(),
+                                        if g.tr == 7 { 0. } else { g.alpha[0] },
+                                        clip,
                                     )? / scale
                                         + g.space
                                         + if code == 32 { g.word } else { 0. });
+                                g.tx += advance * g.sx;
+                                g.ty += advance * g.b;
                                 if let Some(l) = layout.as_deref_mut() {
                                     let text = enc
                                         .get(g.font)
@@ -960,20 +1204,28 @@ impl Pdf {
                                         .unwrap_or_else(|| {
                                             encoding_rs::WINDOWS_1252.decode(unit).0.into_owned()
                                         });
-                                    let x = old * g.m[0] + g.m[4] - self.left;
-                                    let y = self.top - (g.ty + g.rise * g.sy) * g.m[3] - g.m[5];
-                                    let h = g.size.abs() * scale;
-                                    l.push(
-                                        &text,
-                                        crate::text::bounds(
-                                            [x, y - h * 0.82],
-                                            [g.tx * g.m[0] + g.m[4] - self.left, y + h * 0.2],
-                                        ),
-                                    );
+                                    let x = ox - self.left;
+                                    let y = self.top - oy;
+                                    let mut rect = [x, y, x, y];
+                                    for u in [0., advance] {
+                                        for v in [-0.2 * g.size, 0.82 * g.size] {
+                                            let (px, py) =
+                                                (x + ax * u + cx * v, y - ay * u - cy * v);
+                                            rect = [
+                                                rect[0].min(px),
+                                                rect[1].min(py),
+                                                rect[2].max(px),
+                                                rect[3].max(py),
+                                            ]
+                                        }
+                                    }
+                                    l.push(&text, rect);
                                 }
                             }
                         } else {
-                            g.tx -= g.hscale * g.sx * num(item)? * g.size / 1000.;
+                            let adjust = g.hscale * num(item)? * g.size / 1000.;
+                            g.tx -= g.sx * adjust;
+                            g.ty -= g.b * adjust;
                         }
                     }
                 }

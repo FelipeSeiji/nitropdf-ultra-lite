@@ -55,6 +55,7 @@ pub fn expand(
             "Do" => b"XObject".as_slice(),
             "Tf" => b"Font",
             "gs" => b"ExtGState",
+            "sh" => b"Shading",
             _ => {
                 output.push(Command::pack(op)?);
                 continue;

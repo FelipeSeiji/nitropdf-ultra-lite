@@ -375,3 +375,23 @@ fn solid_rect(out: &mut [u32], w: u32, h: u32, path: &Path, mat: Transform, rgb:
     }
     true
 }
+impl Paths {
+    pub fn coverage(&mut self) -> Option<&[u8]> {
+        self.state.coverage().map(|m| m.data())
+    }
+}
+impl Paths {
+    pub fn clip_text(&mut self, mut alpha: Vec<u8>) -> Option<()> {
+        if let Some(old) = &self.state.clip {
+            for (a, b) in alpha.iter_mut().zip(old.data()) {
+                *a = ((*a as u16 * *b as u16 + 127) / 255) as u8
+            }
+        }
+        self.state.clip = Some(Rc::new(Mask::from_vec(
+            alpha,
+            IntSize::from_wh(self.w, self.h)?,
+        )?));
+        self.state.combined = None;
+        Some(())
+    }
+}

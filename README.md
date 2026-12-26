@@ -1,41 +1,52 @@
-# NitroPDF Ultra Lite 1.8.0
+# NitroPDF Ultra Lite 2.3.0
 
-Leitor de PDF em Rust para Linux x86-64, com X11 ou XWayland. O motor nativo abre páginas sob demanda. O leitor permite pesquisar, selecionar texto e preencher formulários simples.
+Leitor de PDF em Rust para Linux x86-64. Abre páginas sob demanda e permite pesquisar, marcar, preencher formulários e exportar cópias. O pacote inclui o executável e o código-fonte.
 
-[**Baixar NitroPDF 1.8.0 para Linux x86-64**](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/download/1.8.0/NitroPDF-1.8.0-linux-x86_64.tar.gz) · [SHA-256 do pacote](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/download/1.8.0/NitroPDF-1.8.0-linux-x86_64.tar.gz.sha256) · [Notas da versão](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/tag/1.8.0)
+[**Baixar NitroPDF 2.3.0 para Linux x86-64**](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/download/2.3.0/NitroPDF-2.3.0-linux-x86_64.tar.gz) · [Verificar SHA-256](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/download/2.3.0/NitroPDF-2.3.0-linux-x86_64.tar.gz.sha256) · [Notas da versão](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/tag/2.3.0)
 
-## Novidades da 1.8.0
+[Validação e limites](VALIDACAO.md) · [Medições](MEDICOES.csv) · [Licença AGPL](LICENSE)
 
-- Pesquise em segundo plano, acompanhe o contador de ocorrências e use `U` para ignorar acentos.
-- Abra as miniaturas com `I`, veja duas páginas com `2` ou ajuste à largura com `W`.
-- Selecione texto entre páginas e guarde marcadores, notas e destaques localmente.
-- Escolha impressora e intervalo de páginas. Após salvar um formulário com F3, a impressão usa a cópia preenchida.
-- Use o Tesseract para reconhecer texto e o Poppler para exibir páginas complexas. Ambos são opcionais.
+## Novidades desde a versão 1.8.0
 
-No teste de rolagem entre páginas, o tempo mediano de CPU caiu de 367,4 ms para 112,5 ms em relação à versão 1.4.0. O ganho varia conforme o PDF e o equipamento.
+- A pesquisa reaproveita texto já extraído e atualiza a contagem enquanto você digita. Cancelar o diálogo de pesquisa preserva a seleção.
+- Duas janelas podem salvar marcadores no mesmo PDF. É possível desfazer, refazer e transferir notas.
+- O OCR funciona em segundo plano na página inteira, numa região ou num intervalo. As miniaturas também são processadas em segundo plano.
+- O menu do botão direito reúne os comandos de leitura e exportação. Há histórico de páginas, documentos recentes, zoom por região, apresentação e sépia.
+- O motor gráfico ganhou suporte a mais imagens e gradientes. A janela pode usar Wayland diretamente via SDL2.
 
-[Resultados dos testes](VALIDACAO.md) · [Medições completas](MEDICOES.csv) · [Licença AGPL](LICENSE)
+Nos testes locais com 300 páginas, a primeira busca caiu de 3.040 ms para 104 ms. O tempo mediano de abertura passou de 50,2 ms para 36,6 ms. Consulte a [metodologia e os limites](VALIDACAO.md) para interpretar os resultados.
 
 ## Primeiros passos
 
-Baixe o pacote e o arquivo SHA-256 acima na mesma pasta e abra o terminal nela. No Debian 13, instale as bibliotecas X11, Xext e FreeType, o KDialog e as fontes URW Base 35 e DejaVu. O programa usa uma tela de 24 bits. Não altera o leitor padrão do sistema.
+No Debian 13, coloque o pacote e o arquivo de verificação na mesma pasta e execute os comandos abaixo. O leitor não altera o aplicativo padrão do sistema.
 
 ```sh
-sudo apt install libx11-6 libxext6 libfreetype6 kdialog fonts-urw-base35 fonts-dejavu-core
-sha256sum -c NitroPDF-1.8.0-linux-x86_64.tar.gz.sha256
-tar -xzf NitroPDF-1.8.0-linux-x86_64.tar.gz
+sudo apt install libx11-6 libxext6 libfreetype6 libpng16-16t64 libjpeg62-turbo libtiff6 libopenjp2-7 libsdl2-2.0-0 kdialog fonts-urw-base35 fonts-dejavu-core
+sha256sum -c NitroPDF-2.3.0-linux-x86_64.tar.gz.sha256
+tar -xzf NitroPDF-2.3.0-linux-x86_64.tar.gz
 cd nitropdf-ultra-lite
 sha256sum -c SHA256SUMS
 ./nitropdf
 ```
 
-Para abrir um PDF diretamente, use `./nitropdf arquivo.pdf`. A opção `-r 192` define a resolução inicial em dpi. Use `./nitropdf --compat arquivo.pdf` se o índice não abrir sob demanda. Esse modo carrega o documento integralmente e usa mais memória, especialmente durante a pesquisa.
+Use `./nitropdf arquivo.pdf` para abrir um arquivo e `./nitropdf -r 192 arquivo.pdf` para escolher a resolução inicial. Se o índice não abrir sob demanda, experimente `./nitropdf --compat arquivo.pdf`. Esse modo carrega o documento inteiro. As buscas compartilham o documento em memória.
+
+O padrão é X11 ou XWayland com profundidade de 24 bits quando `DISPLAY` está disponível. Use `NITRO_WAYLAND=1 ./nitropdf arquivo.pdf` para escolher Wayland diretamente. Se houver apenas `WAYLAND_DISPLAY`, essa escolha é automática. Defina `NITRO_WAYLAND=0` para forçar X11. O KDialog fornece os diálogos externos.
 
 ## Atalhos
 
 | Controle | Ação |
 |---|---|
-| F1 | Mostrar a ajuda |
+| F1 / botão direito | Ajuda ou menu de comandos |
+| Ctrl+O / Ctrl+R | Abrir PDF em outra janela ou escolher um dos 12 documentos recentes |
+| Arrastar um PDF para a janela | Abrir o arquivo local em nova janela |
+| [ / ] | Voltar ou avançar no histórico de páginas |
+| Ctrl+B / F9 | Alternar barra de ferramentas ou apresentação |
+| Shift+S / Z | Alternar sépia ou arrastar para ampliar uma região |
+| Ctrl+F | Pesquisar ao digitar. Enter encerra a digitação. Esc cancela |
+| Ctrl+Z / Ctrl+Y | Desfazer ou refazer operações de notas, destaques e marcadores |
+| Ctrl+E / Ctrl+I | Exportar ou importar notas de um arquivo .notes |
+| Shift+O / Shift+X | OCR por intervalo ou numa região desenhada com o mouse |
 | N / P ou PgDown / PgUp | Avançar ou voltar uma página |
 | G, Home, End | Ir para página, início ou fim |
 | Setas ou roda | Rolar |
@@ -66,7 +77,15 @@ Na visão de duas páginas ou de miniaturas use N/P para mudar de grupo, clique 
 
 A busca percorre o documento em segundo plano a partir da página atual. O contador pode mudar enquanto outras páginas são processadas. O resultado ativo fica laranja e os demais aparecem em amarelo. Esc descarta a busca. Um trabalho de extração já iniciado pode terminar em segundo plano. A leitura de colunas usa uma heurística para dois blocos alinhados. A ordem de leitura de tabelas, ligaduras, textos verticais ou fontes com mapeamento incompleto pode ser imprecisa. O índice admite até 500 mil unidades por página e avisa no título sobre páginas incompletas.
 
-O OCR é opcional. No Debian, instale `tesseract-ocr` e `tesseract-ocr-por`. Pressione O e aguarde o reconhecimento local. Ctrl+C copia o texto reconhecido e / permite pesquisá-lo. O resultado é mantido em memória para a última página reconhecida. A operação pode interromper a interação enquanto o Tesseract trabalha. Para outros idiomas, instale os dados correspondentes e use, por exemplo, `NITRO_OCR_LANG=por+eng ./nitropdf arquivo.pdf`.
+O OCR é opcional. No Debian, instale `tesseract-ocr` e `tesseract-ocr-por`. Pressione O para a página atual. Shift+O pede a última página e o idioma, como `por` ou `por+eng`. Em lotes de várias páginas, o leitor reaproveita o texto que já existe. Shift+X reconhece a região arrastada na página atual. Esc solicita o cancelamento. O progresso aparece no título.
+
+Ctrl+C copia a seleção e / pesquisa o texto. O resultado regional substitui o texto pesquisável daquela página na sessão. O cache de OCR reserva até 16 MiB para resultados anteriores, podendo manter um único resultado maior. Use `NITRO_OCR_CACHE=0` para manter apenas o último e `NITRO_OCR_LANG=eng` para escolher outro idioma instalado. O OCR não cria uma camada de texto no PDF.
+
+## Exportação
+
+Ctrl+E oferece PNG ou JPEG da página renderizada, extração de páginas, cópia PDF com anotações e arquivo .notes. Use um nome de saída livre. A imagem respeita a rotação, com até 144 dpi e 4.800 pixels no lado maior. Filtros da interface e notas locais ficam fora da imagem.
+
+Para extrair, informe algo como `1-3,5`. As páginas saem na ordem original, sem repetições. O procedimento pode manter metadados, formulários e outros recursos do documento. Evite usá-lo para remover dados sensíveis. Na cópia anotada, marcadores e notas sem seleção viram comentários. Trechos marcados viram destaques com comentário. Confira o resultado em um leitor que exiba anotações PDF. As exportações em PDF carregam o documento completo em memória.
 
 ## Formulários e impressão
 
@@ -78,7 +97,11 @@ Para imprimir, instale `cups-client` e configure a impressora. Ctrl+P oferece a 
 
 ## Privacidade, notas e recarga
 
-Marcadores pessoais, notas e destaques são locais. Não são incorporados ao PDF. O leitor guarda esses itens em texto simples em arquivos .notes e a posição de leitura em outro arquivo, sob `$XDG_STATE_HOME/nitropdf` ou `~/.local/state/nitropdf`. A identificação usa caminho, tamanho e data de modificação. Mover ou alterar o PDF pode desvincular os itens. O histórico restaura posição, zoom, ajuste, rotação, cores, rolagem contínua, visão dupla e preferência de acentos. Use `NITRO_HISTORY=0` para manter os itens pessoais somente na sessão. O conteúdo copiado fica disponível pelo X11 enquanto o leitor está aberto, até 240 kB por seleção.
+Notas e destaques ficam em texto simples em arquivos .notes. O leitor só incorpora esses itens a uma cópia PDF quando você solicita a exportação. A posição de leitura e os caminhos recentes ficam em arquivos separados sob `$XDG_STATE_HOME/nitropdf` ou `~/.local/state/nitropdf`. Use `NITRO_HISTORY=0` para manter os dados pessoais apenas na sessão.
+
+Ao gravar, o leitor bloqueia o arquivo de controle, relê os itens e aplica a mudança pelo identificador. J atualiza a lista manualmente. O histórico de desfazer pertence à janela. Se houver uma gravação interrompida, a próxima abertura recupera a etapa finalizada e descarta a etapa incompleta na próxima escrita.
+
+Em sistemas que informam a data de criação, a identificação combina dispositivo, inode e criação. Renomear no mesmo sistema de arquivos conserva as notas. Substituir ou copiar o PDF pode gerar uma nova identidade. Sem data de criação, vale a chave anterior baseada em caminho, tamanho e modificação. Abra o PDF no local original antes de movê-lo para migrar as notas da 1.8.0. Use Ctrl+E e Ctrl+I para transferi-las entre cópias. Confira os números das páginas após alterações. A área de transferência aceita até 8 MiB por seleção e depende da sessão gráfica.
 
 A recarga automática é opcional. Ative com L ou `NITRO_RELOAD=1`. Se houver um formulário alterado ou uma cópia salva na sessão, a recarga automática é suspensa. F5 volta ao original quando não há edição pendente.
 
@@ -86,7 +109,9 @@ PDFs protegidos usam o suporte do lopdf e abrem somente para leitura. O leitor d
 
 ## Compatibilidade gráfica opcional
 
-O motor nativo funciona sem Poppler. Para ampliar a cobertura de JPEG 2000, imagens de 1 bit, gradientes, transparências, máscaras, fontes, texto inclinado e cores CMYK ou ICC, instale `poppler-utils`. A cobertura depende da versão e da configuração dessas ferramentas.
+O motor local aceita imagens monocromáticas e indexadas RGB, CCITT G3 e G4 com libtiff, JPEG CMYK e JPEG 2000 simples de 8 bits com OpenJPEG. Inclui gradientes lineares e radiais RGB de função tipo 2, máscaras de estêncil, recorte de texto e transformações de glifos. Para a suavização horizontal, use `NITRO_INTERPOLATE=1` ou `0`. Sem essa variável, vale o sinalizador Interpolate da imagem.
+
+O suporte é parcial. Perfis ICC complexos, conversão CMYK, máscaras, fontes CID, texto inclinado, padrões e gradientes compostos podem divergir do original. Para ampliar a compatibilidade, instale `poppler-utils` e use uma das opções abaixo.
 
 ```sh
 NITRO_FALLBACK=1 ./nitropdf arquivo.pdf
@@ -99,11 +124,13 @@ O leitor é experimental. Não executa JavaScript, não processa XFA nem valida 
 
 ## Desempenho
 
-O modo sob demanda compartilha o cache de JPEG entre páginas, reutiliza fontes, glifos e operações preparadas, mantém uma página adjacente elegível na transição e atualiza as faixas expostas. A rotação usa blocos de 32 pixels. A descompressão Flate pode continuar da linha anterior em fluxos simples residentes de até 512 KiB. O cache de JPEG aceita `NITRO_CACHE_MB=0`, `4`, `8` ou `16` com padrão de 8 MiB. Os caches de fontes e de texto têm orçamentos separados. Esses valores não limitam a memória total do processo.
+O modo sob demanda compartilha o cache de JPEG entre páginas, reutiliza fontes, glifos e operações preparadas, mantém uma página adjacente elegível na transição e atualiza as faixas expostas. A rotação usa blocos de 32 pixels. A descompressão Flate pode continuar da linha anterior em fluxos simples residentes de até 512 KiB. O cache de JPEG aceita `NITRO_CACHE_MB=0`, `4`, `8` ou `16` com padrão de 8 MiB. Os caches de fontes e de texto têm orçamentos separados. Esses valores não limitam a memória total do processo. A pesquisa mantém até 8 MiB de layouts e 4.096 páginas. As miniaturas e a visão dupla compartilham um cache de 12 MiB. A rolagem reaproveita faixas recentes de até 128 linhas dentro de 768 KiB.
 
 ## Compilação
 
-Com Rust 1.92, Cargo, GCC, pkg-config, libx11-dev, libxext-dev, libfreetype-dev e as fontes acima, execute na pasta do projeto antes de substituir o executável distribuído.
+O projeto usa Rust 1.92, Cargo, GCC, pkg-config e cabeçalhos de desenvolvimento. No Debian 13, instale também `libx11-dev libxext-dev libfreetype-dev libjpeg62-turbo-dev libpng-dev libopenjp2-7-dev libtiff-dev libsdl2-dev`. Os testes de renderização usam as fontes e bibliotecas indicadas na instalação.
+
+A entrada fica em `src/main.rs` e a interação principal em `src/app.rs`. Leitura, renderização, busca, anotações e interface ficam em subpastas de `src/`. Os arquivos de teste estão em `fixtures/`.
 
 ```sh
 cargo test --locked

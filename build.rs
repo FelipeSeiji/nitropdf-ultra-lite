@@ -1,5 +1,11 @@
 use std::process::Command;
 fn main() {
+    for lib in ["png16.so.16", "jpeg.so.62"] {
+        println!("cargo:rustc-link-arg=-l:lib{lib}");
+    }
+    for f in ["codecs.h", "desktop.h"] {
+        println!("cargo:rerun-if-changed={f}");
+    }
     let obj = format!("{}/bridge.o", std::env::var("OUT_DIR").unwrap());
     println!("cargo:rustc-link-arg={obj}");
     let mut gcc = Command::new("gcc");

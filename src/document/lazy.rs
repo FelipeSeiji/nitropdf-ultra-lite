@@ -24,6 +24,13 @@ pub struct Images {
     slots: HashMap<ObjectId, (u64, usize)>,
 }
 impl Images {
+    pub fn duplicate(&self) -> Option<Self> {
+        Some(Self::from_slots(
+            self.file.try_clone().ok()?,
+            self.stamp.clone(),
+            self.slots.clone(),
+        ))
+    }
     pub fn from_slots(file: File, stamp: Stamp, slots: HashMap<ObjectId, (u64, usize)>) -> Self {
         Self { file, stamp, slots }
     }
