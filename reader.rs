@@ -13,6 +13,14 @@ fn password(retry: bool) -> Option<String> {
     ])
 }
 pub struct Reader {
+    pub external: bool,
+    pub force_external: bool,
+    adjacent: Option<(i32, Pdf, [f32; 2], bool)>,
+    prepared: bool,
+
+    pub original: Option<crate::files::Identity>,
+    pub saved: Option<crate::files::Identity>,
+
     pub pdf: Pdf,
     pub(crate) source: Option<std::sync::Arc<crate::demand::Source>>,
     pub(crate) current: i32,
@@ -216,6 +224,12 @@ impl Reader {
     fn from_pdf(pdf: Pdf) -> Self {
         Self {
             source: None,
+            external: false,
+            force_external: false,
+            adjacent: None,
+            prepared: false,
+            original: None,
+            saved: None,
             current: 0,
             count: pdf.pages.len() as i32,
             pdf,
@@ -227,6 +241,9 @@ impl Reader {
         }
     }
     pub fn mode(&self) -> &str {
+        if self.external {
+            return "Poppler";
+        }
         if self.source.is_some() && self.pdf.protected {
             "Sob demanda • protegido"
         } else if self.source.is_some() {
@@ -235,36 +252,105 @@ impl Reader {
             "Integral"
         }
     }
+    pub fn release_adjacent(&mut self) {
+        self.adjacent = None;
+    }
     pub fn load(&mut self, n: i32, size: &mut [f32; 2]) -> bool {
-        let local = if let Some(source) = &self.source {
+        if n < 0 || n >= self.count {
+            return false;
+        }
+        if let Some(source) = &self.source {
             if !source.valid() {
                 return false;
             }
-            if n != self.current || self.pdf.doc.objects.is_empty() {
-                self.pdf.release_page();
-                let Some(pdf) = source.page(n) else {
-                    return false;
+            if n != self.current {
+                let next = if self.adjacent.as_ref().is_some_and(|v| v.0 == n) {
+                    self.adjacent.take().unwrap()
+                } else {
+                    self.adjacent = None;
+                    let Some(mut page) = source.page(n) else {
+                        return false;
+                    };
+                    page.share(&self.pdf);
+                    let mut dim = [0.; 2];
+                    let Some(ext) = Self::prepare(
+                        &mut page,
+                        0,
+                        &mut dim,
+                        self.force_external,
+                        self.original.is_some(),
+                    ) else {
+                        return false;
+                    };
+                    (n, page, dim, ext)
                 };
-                self.pdf = pdf;
+                let old = std::mem::replace(&mut self.pdf, next.1);
+                if self.prepared && self.current.abs_diff(n) == 1 && old.cacheable() {
+                    self.adjacent = Some((self.current, old, self.dim, self.external));
+                }
+                self.dim = next.2;
+                self.external = next.3;
+                self.prepared = true;
+                self.current = n;
             }
-            0
-        } else {
-            n
-        };
-        self.current = n;
-        if !self.pdf.load(local, size) {
-            return false;
         }
-        self.dim = *size;
-        self.rotation = (self.pdf.rotation + self.turn) % 360;
+        if !self.prepared || self.current != n {
+            self.prepared = false;
+            let Some(ext) = Self::prepare(
+                &mut self.pdf,
+                if self.source.is_some() { 0 } else { n },
+                &mut self.dim,
+                self.force_external,
+                self.original.is_some(),
+            ) else {
+                return false;
+            };
+            self.current = n;
+            self.external = ext;
+            self.prepared = true;
+        }
+        self.rotation = (if self.external { 0 } else { self.pdf.rotation } + self.turn) % 360;
+        *size = self.dim;
         if self.rotation % 180 != 0 {
             size.swap(0, 1)
         }
         true
     }
+    fn prepare(p: &mut Pdf, n: i32, dim: &mut [f32; 2], force: bool, file: bool) -> Option<bool> {
+        *dim = [0.; 2];
+        let ok = p.load(n, dim);
+        if !crate::valid_size(*dim) {
+            return None;
+        }
+        if ok && !force {
+            return Some(false);
+        }
+        if !file || p.protected || (!force && std::env::var("NITRO_FALLBACK").as_deref() != Ok("1"))
+        {
+            return None;
+        }
+        if p.rotation % 180 != 0 {
+            dim.swap(0, 1)
+        }
+        Some(true)
+    }
+    pub fn raw(&self, out: &mut [u32], w: i32, x: i32, y: i32, s: f32) -> Option<()> {
+        if self.external {
+            crate::external::raster(self.original.as_ref()?, self.current, out, w, x, y, s)
+        } else {
+            self.pdf.paint(out, w, x, y, s)
+        }
+    }
+    pub fn layout(&self) -> Option<crate::text::Layout> {
+        if self.external {
+            crate::external::layout(self.original.as_ref()?, self.current)
+        } else {
+            self.pdf.layout()
+        }
+    }
     pub fn paint(&self, out: &mut [u32], w: i32, x: i32, y: i32, s: f32) -> Option<()> {
         if self.rotation == 0 {
-            return self.pdf.paint(out, w, x, y, s);
+            return self.raw(out, w, x, y, s);
         }
         let h = out.len() as i32 / w;
         let [pw, ph] = self.dim.map(|a| (a * s).ceil() as i32);
@@ -275,20 +361,24 @@ impl Reader {
             _ => return None,
         };
         if self.rotation == 180 {
-            self.pdf.paint(out, rw, u, v, s)?;
+            self.raw(out, rw, u, v, s)?;
             out.reverse();
             return Some(());
         }
         let mut buf = self.scratch.borrow_mut();
         buf.resize(out.len(), u32::MAX);
         buf.fill(u32::MAX);
-        self.pdf.paint(&mut buf, rw, u, v, s)?;
-        for j in 0..h {
-            for i in 0..w {
-                out[(j * w + i) as usize] = buf[match self.rotation {
-                    90 => (w - 1 - i) * h + j,
-                    _ => i * h + h - 1 - j,
-                } as usize];
+        self.raw(&mut buf, rw, u, v, s)?;
+        for by in (0..h).step_by(32) {
+            for bx in (0..w).step_by(32) {
+                for j in by..(by + 32).min(h) {
+                    for i in bx..(bx + 32).min(w) {
+                        out[(j * w + i) as usize] = buf[match self.rotation {
+                            90 => (w - 1 - i) * h + j,
+                            _ => i * h + h - 1 - j,
+                        } as usize];
+                    }
+                }
             }
         }
         Some(())
@@ -358,10 +448,16 @@ impl Reader {
                 d.set("NeedAppearances", true);
             }
         }
+        self.adjacent = None;
+        self.saved = None;
         self.dirty = true;
         Some(())
     }
     pub fn edit(&mut self) {
+        if self.external {
+            dialog(&["--msgbox", "Edição disponível apenas no motor nativo."]);
+            return;
+        }
         if self.pdf.protected {
             dialog(&["--msgbox", "PDF protegido aberto somente para leitura."]);
             return;
@@ -423,8 +519,27 @@ impl Reader {
     pub fn save(&mut self) {
         if self.dirty {
             if let Some(v) = dialog(&["--getsavefilename", ".", "*.pdf"]) {
-                if self.write(&v).is_err() {
-                    dialog(&["--error", "Não foi possível salvar. Use um nome novo."]);
+                match self.write(&v) {
+                    Ok(()) => {
+                        self.saved = crate::files::Identity::read(&v).ok();
+                        if self.saved.is_none() {
+                            self.dirty = true;
+                            dialog(&["--error", "Não foi possível verificar a cópia."]);
+                        }
+                    }
+                    Err(e) => {
+                        let reason = match e.kind() {
+                            std::io::ErrorKind::AlreadyExists => {
+                                "Escolha outro nome. O arquivo já existe."
+                            }
+                            std::io::ErrorKind::PermissionDenied => {
+                                "Sem permissão para gravar nessa pasta."
+                            }
+                            std::io::ErrorKind::StorageFull => "Espaço insuficiente no disco.",
+                            _ => "Confira a pasta e o arquivo de origem.",
+                        };
+                        dialog(&["--error", &format!("{reason}\n{e}")]);
+                    }
                 }
             }
         }

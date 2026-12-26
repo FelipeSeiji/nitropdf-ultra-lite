@@ -327,7 +327,6 @@ impl ttf_parser::OutlineBuilder for Outline {
     }
 }
 
-
 // Opaque single rectangles on the pixel grid need neither an AA mask nor
 // a generic scan converter. Fractional edges stay with the full rasterizer.
 fn solid_rect(out: &mut [u32], w: u32, h: u32, path: &Path, mat: Transform, rgb: u32) -> bool {

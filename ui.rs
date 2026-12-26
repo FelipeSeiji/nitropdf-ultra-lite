@@ -2,15 +2,14 @@
 use crate::{
     dialog,
     reader::Reader,
-    text::{bounds, rotate, Layout, Rect},
+    text::{bounds, rotate, Rect},
 };
-use std::{ffi::CString, path::PathBuf, rc::Rc};
+use std::{ffi::CString, path::PathBuf};
 extern "C" {
     pub fn fullscreen();
     pub fn cancel_frame();
     fn mouse(y: *mut i32) -> i32;
     fn copy_text(s: *const i8);
-    fn progress(title: *const i8) -> i32;
 }
 pub fn pointer() -> [i32; 2] {
     let mut y = 0;
@@ -25,33 +24,6 @@ pub fn copy(text: &str) {
     if !text.is_empty() {
         let c = CString::new(text.replace('\0', "�")).unwrap();
         unsafe { copy_text(c.as_ptr()) }
-    }
-}
-pub fn print(path: &str, pdf: &Reader) {
-    if pdf.protected || pdf.dirty {
-        dialog(&[
-            "--msgbox",
-            "Para imprimir, abra uma cópia salva e sem proteção.",
-        ]);
-        return;
-    }
-    if dialog(&[
-        "--inputbox",
-        "Imprimir o arquivo original inteiro na impressora padrão? Digite IMPRIMIR.",
-    ])
-    .as_deref()
-        != Some("IMPRIMIR")
-    {
-        return;
-    }
-    let ok = std::fs::File::open(path)
-        .and_then(|f| std::process::Command::new("lp").stdin(f).status())
-        .is_ok_and(|s| s.success());
-    if !ok {
-        dialog(&[
-            "--error",
-            "Falha ao enviar à impressora. Confira o CUPS e o comando lp.",
-        ]);
     }
 }
 pub fn history(path: &str) -> Option<PathBuf> {
@@ -78,147 +50,47 @@ pub fn history(path: &str) -> Option<PathBuf> {
         .ok()?;
     Some(dir.join(format!("{:016x}", key.finish())))
 }
-pub fn read_pos(path: &Option<PathBuf>, total: i32) -> Option<[i32; 4]> {
-    let v = std::fs::read_to_string(path.as_ref()?)
-        .ok()?
+pub fn read_pos(path: &Option<PathBuf>, total: i32) -> Option<[i32; 10]> {
+    let text = std::fs::read_to_string(path.as_ref()?).ok()?;
+    parse_pos(&text, total)
+}
+pub fn parse_pos(text: &str, total: i32) -> Option<[i32; 10]> {
+    let mut v = text
         .split_whitespace()
         .map(str::parse)
         .collect::<Result<Vec<i32>, _>>()
         .ok()?;
-    let a: [i32; 4] = v.try_into().ok()?;
-    ((0..total).contains(&a[0]) && (24..=768).contains(&a[3])).then_some(a)
+    if v.len() == 4 {
+        v.resize(10, 0)
+    }
+    let a: [i32; 10] = v.try_into().ok()?;
+    ((0..total).contains(&a[0])
+        && (24..=768).contains(&a[3])
+        && [0, 90, 180, 270].contains(&a[4])
+        && (0..=2).contains(&a[5])
+        && a[6..].iter().all(|v| (0..=1).contains(v)))
+    .then_some(a)
 }
-pub fn write_pos(path: &Option<PathBuf>, n: i32, x: i32, y: i32, dpi: i32) {
+pub fn write_pos(path: &Option<PathBuf>, state: [i32; 10]) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     if let Some(p) = path {
         let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, format!("{n} {x} {y} {dpi}")).is_ok() {
-            let _ = std::fs::rename(tmp, p);
-        }
-    }
-}
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-type Job = (i32, Sender<Option<Layout>>);
-fn worker(source: std::sync::Arc<crate::demand::Source>) -> Option<Sender<Job>> {
-    let (tx, rx) = mpsc::channel::<Job>();
-    std::thread::Builder::new()
-        .name("texto".into())
-        .spawn(move || {
-            while let Ok((i, reply)) = rx.recv() {
-                let result = source.page(i).and_then(|mut p| {
-                    if !p.load(0, &mut [0.; 2]) {
-                        return None;
-                    }
-                    p.layout()
-                });
-                let _ = reply.send(result);
-            }
-        })
-        .ok()?;
-    Some(tx)
-}
-pub struct Search {
-    jobs: Option<Sender<Job>>,
-    cache: crate::cache::Cache<i32, Layout>,
-    pub term: String,
-    pub next: Option<(i32, usize)>,
-}
-impl Default for Search {
-    fn default() -> Self {
-        Self {
-            jobs: None,
-            cache: crate::cache::Cache::new(2 << 20),
-            term: String::new(),
-            next: None,
-        }
-    }
-}
-impl Search {
-    pub fn layout(&mut self, pdf: &mut Reader, i: i32) -> Option<Rc<Layout>> {
-        if let Some(v) = self.cache.get(&i) {
-            return Some(v);
-        }
-        let l = if i == pdf.current {
-            pdf.layout()?
-        } else if let Some(src) = &pdf.source {
-            let mut p = src.page(i)?;
-            if !p.load(0, &mut [0.; 2]) {
-                return None;
-            }
-            p.layout()?
-        } else {
-            let old = pdf.current;
-            let v = pdf.load(i, &mut [0.; 2]).then(|| pdf.layout()).flatten();
-            if !pdf.load(old, &mut [0.; 2]) {
-                return None;
-            }
-            v?
-        };
-        let l = Rc::new(l);
-        self.cache.insert(i, l.clone(), l.bytes());
-        Some(l)
-    }
-    pub fn find(&mut self, pdf: &mut Reader, n: i32, new: bool) -> Option<(i32, Vec<Rect>)> {
-        if new || self.term.is_empty() {
-            self.term = dialog(&["--inputbox", "Pesquisar texto"])?.to_lowercase();
-            self.next = None;
-        }
-        let start = self.next.filter(|p| p.0 == n).map_or(0, |p| p.1);
-        let mut skipped = 0;
-        for j in 0..pdf.count.saturating_add((start > 0) as i32) {
-            let i = ((n as i64 + j as i64) % pdf.count as i64) as i32;
-            let title = CString::new(format!(
-                "NitroPDF | Pesquisa {} / {} | Esc cancela",
-                i + 1,
-                pdf.count
-            ))
-            .unwrap();
-            if unsafe { progress(title.as_ptr()) } != 0 {
-                return None;
-            }
-            let layout = if let Some(cached) = self.cache.get(&i) {
-                Some(cached)
-            } else if let Some(source) = &pdf.source {
-                if self.jobs.is_none() {
-                    self.jobs = worker(source.clone());
-                }
-                if let Some(jobs) = &self.jobs {
-                    let (tx, rx): (Sender<_>, Receiver<_>) = mpsc::channel();
-                    jobs.send((i, tx)).ok()?;
-                    loop {
-                        match rx.recv_timeout(std::time::Duration::from_millis(16)) {
-                            Ok(Some(l)) => {
-                                let l = Rc::new(l);
-                                self.cache.insert(i, l.clone(), l.bytes());
-                                break Some(l);
-                            }
-                            Ok(None) | Err(RecvTimeoutError::Disconnected) => break None,
-                            Err(RecvTimeoutError::Timeout) => {
-                                if unsafe { progress(title.as_ptr()) } != 0 {
-                                    return None;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    self.layout(pdf, i)
-                }
+        if let Ok(mut file) = std::fs::File::options()
+            .create_new(true)
+            .mode(0o600)
+            .write(true)
+            .open(&tmp)
+        {
+            if file
+                .write_all(state.map(|i| i.to_string()).join(" ").as_bytes())
+                .is_ok()
+            {
+                let _ = std::fs::rename(&tmp, p);
             } else {
-                self.layout(pdf, i)
-            };
-            let Some(l) = layout else {
-                skipped += 1;
-                continue;
-            };
-            if let Some((end, r)) = l.find(&self.term, if j == 0 { start } else { 0 }) {
-                self.next = Some((i, end));
-                return Some((i, r));
+                let _ = std::fs::remove_file(tmp);
             }
         }
-        dialog(&[
-            "--msgbox",
-            &format!("Texto não encontrado. Páginas que não puderam ser pesquisadas: {skipped}."),
-        ]);
-        None
     }
 }
 pub fn overlay(
@@ -230,6 +102,29 @@ pub fn overlay(
     pdf: &Reader,
     marks: &[Rect],
     selected: bool,
+    dark: bool,
+) {
+    tint(
+        out,
+        w,
+        x,
+        y,
+        s,
+        pdf,
+        marks,
+        if selected { 0x53bfff } else { 0xffdf00 },
+        dark,
+    )
+}
+pub fn tint(
+    out: &mut [u32],
+    w: i32,
+    x: i32,
+    y: i32,
+    s: f32,
+    pdf: &Reader,
+    marks: &[Rect],
+    color: u32,
     dark: bool,
 ) {
     if dark {
@@ -247,7 +142,6 @@ pub fn overlay(
         let fy = |v: f32| ((v * s - y as f32).round() as i32).clamp(0, h);
         for j in fy(t)..fy(bot) {
             for p in &mut out[(j * w + fx(l)) as usize..(j * w + fx(r)) as usize] {
-                let color = if selected { 0x53bfff } else { 0xffdf00 };
                 *p = 0xff000000 | ((*p & 0xfefefe) >> 1) + ((color & 0xfefefe) >> 1);
             }
         }

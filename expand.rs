@@ -19,12 +19,18 @@ impl Command {
         if op.operator.as_bytes().contains(&0) {
             return None;
         }
-        code.get_mut(..op.operator.len())?.copy_from_slice(op.operator.as_bytes());
-        Some(Self { code, operands: op.operands.into_boxed_slice() })
+        code.get_mut(..op.operator.len())?
+            .copy_from_slice(op.operator.as_bytes());
+        Some(Self {
+            code,
+            operands: op.operands.into_boxed_slice(),
+        })
     }
 
     pub fn operator(&self) -> &str {
-        std::str::from_utf8(&self.code).unwrap().trim_end_matches('\0')
+        std::str::from_utf8(&self.code)
+            .unwrap()
+            .trim_end_matches('\0')
     }
 }
 

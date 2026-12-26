@@ -315,16 +315,18 @@ dependencies = [
 
 [[package]]
 name = "nitropdf"
-version = "1.4.0"
+version = "1.8.0"
 dependencies = [
  "bytemuck",
  "encoding_rs",
  "flate2",
  "jpeg-decoder",
+ "libc",
  "lopdf",
  "time",
  "tiny-skia",
  "ttf-parser",
+ "unicode-normalization",
 ]
 
 [[package]]

@@ -16,15 +16,20 @@ pub fn bounds(a: [f32; 2], b: [f32; 2]) -> Rect {
         a[1].max(b[1]),
     ]
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Layout {
+    pub truncated: bool,
     pub text: String,
     lower: String,
     spans: Vec<(usize, usize, Rect)>,
 }
 impl Layout {
     pub fn push(&mut self, s: &str, r: Rect) {
-        if self.spans.len() >= 200000 || s.is_empty() {
+        if self.spans.len() >= 500000 {
+            self.truncated = true;
+            return;
+        }
+        if s.is_empty() {
             return;
         }
         if let Some((_, _, p)) = self.spans.last() {
@@ -49,6 +54,7 @@ impl Layout {
             + self.lower.capacity()
             + self.spans.capacity() * std::mem::size_of::<(usize, usize, Rect)>()
     }
+    #[cfg(test)]
     pub fn find(&self, term: &str, start: usize) -> Option<(usize, Vec<Rect>)> {
         let at = start + self.lower.get(start..)?.find(term)?;
         let end = at + term.len();
@@ -92,4 +98,165 @@ fn repeated() {
     assert_eq!(r[0][0], 10.);
     assert_eq!(l.find("ação", p).unwrap().1[0][1], 50.);
     assert_eq!(l.select([40., 52.], [12., 21.]).unwrap().0, "Ação\nAÇÃO");
+}
+impl Layout {
+    pub fn word_box(&mut self, word: &str, r: Rect) {
+        let dx = (r[2] - r[0]) / word.chars().count().max(1) as f32;
+        for (i, c) in word.chars().enumerate() {
+            let x = r[0] + i as f32 * dx;
+            self.push(c.encode_utf8(&mut [0; 4]), [x, r[1], x + dx, r[3]])
+        }
+    }
+}
+pub fn fold(s: &str, ignore: bool) -> String {
+    use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+    let low = s.to_lowercase();
+    if !ignore {
+        return low;
+    }
+    low.nfd().filter(|c| !is_combining_mark(*c)).collect()
+}
+impl Layout {
+    fn part(&self, i: usize) -> &str {
+        let a = self.spans[i].0;
+        let b = self.spans.get(i + 1).map_or(self.text.len(), |v| v.0);
+        &self.text[a..b]
+    }
+    pub fn occurrences(&self, term: &str, ignore: bool) -> Vec<Vec<Rect>> {
+        let term = fold(term, ignore);
+        if term.is_empty() {
+            return vec![];
+        }
+        let mut folded = String::new();
+        let mut offsets = Vec::new();
+        if ignore {
+            for i in 0..self.spans.len() {
+                offsets.push(folded.len());
+                folded.push_str(&fold(self.part(i), true));
+            }
+        }
+        let src = if ignore { &folded } else { &self.lower };
+        let at = |i: usize| if ignore { offsets[i] } else { self.spans[i].1 };
+        src.match_indices(&term)
+            .filter_map(|(a, _)| {
+                let mut lo = 0;
+                let mut hi = self.spans.len();
+                while lo < hi {
+                    let m = (hi + lo) / 2;
+                    if at(m) <= a {
+                        lo = m + 1
+                    } else {
+                        hi = m
+                    }
+                }
+                let spans = (lo.saturating_sub(1)..self.spans.len())
+                    .take_while(|&i| at(i) < a + term.len())
+                    .map(|i| self.spans[i].2)
+                    .collect::<Vec<_>>();
+                (!spans.is_empty()).then_some(spans)
+            })
+            .collect()
+    }
+    pub fn word(&self, [x, y]: [f32; 2]) -> Option<(String, Vec<Rect>)> {
+        let i = self.spans.iter().position(|v| {
+            let [a, b, c, d] = v.2;
+            x >= a && x <= c && y >= b && y <= d
+        })?;
+        let valid = |j: usize| self.part(j).starts_with(char::is_alphanumeric);
+        if !valid(i) {
+            return None;
+        }
+        let (mut a, mut b) = (i, i);
+        while a > 0 && valid(a - 1) && !self.part(a - 1).ends_with(char::is_whitespace) {
+            a -= 1
+        }
+        while b + 1 < self.spans.len()
+            && valid(b + 1)
+            && !self.part(b).ends_with(char::is_whitespace)
+        {
+            b += 1
+        }
+        Some(self.range(a, b))
+    }
+    fn range(&self, a: usize, b: usize) -> (String, Vec<Rect>) {
+        let end = self.spans.get(b + 1).map_or(self.text.len(), |v| v.0);
+        (
+            self.text[self.spans[a].0..end].trim_end().into(),
+            self.spans[a..=b].iter().map(|v| v.2).collect(),
+        )
+    }
+    pub fn edge(&self, p: [f32; 2], after: bool) -> Option<(String, Vec<Rect>)> {
+        let r = if after {
+            self.spans.last()?
+        } else {
+            self.spans.first()?
+        }
+        .2;
+        self.select(p, [(r[0] + r[2]) / 2., (r[1] + r[3]) / 2.])
+    }
+    // Only reorder when two repeated, aligned columns have a clear gutter.
+    pub fn columns(&mut self) {
+        if self.spans.len() < 6 {
+            return;
+        }
+        let mut runs = vec![0];
+        for i in 1..self.spans.len() {
+            let a = self.spans[i - 1].2;
+            let b = self.spans[i].2;
+            let h = (b[3] - b[1]).abs().max(1.);
+            if (a[3] - b[3]).abs() > 0.6 * h || b[0] - a[2] > 3. * h || b[0] < a[0] - h {
+                runs.push(i)
+            }
+        }
+        if runs.len() < 6 {
+            return;
+        }
+        let left = runs
+            .iter()
+            .map(|i| self.spans[*i].2[0])
+            .fold(f32::MAX, f32::min);
+        let right = runs
+            .iter()
+            .map(|i| self.spans[*i].2[0])
+            .fold(f32::MIN, f32::max);
+        let h = (self.spans[0].2[3] - self.spans[0].2[1]).abs().max(1.);
+        if right - left < 7. * h {
+            return;
+        }
+        let side = |i: usize| self.spans[i].2[0] > (right + left) * 0.5;
+        let mut ranges = Vec::new();
+        let mut count = [0; 2];
+        for (j, &a) in runs.iter().enumerate() {
+            let end = runs.get(j + 1).copied().unwrap_or(self.spans.len());
+            let s = side(a);
+            let r = self.spans[a].2;
+            if (r[0] - if s { right } else { left }).abs() > h * 2.
+                || (!s && self.spans[end - 1].2[2] > right - h)
+            {
+                return;
+            }
+            count[s as usize] += 1;
+            ranges.push((s, r[1], a, end));
+        }
+        if count.iter().any(|v| *v < 3) {
+            return;
+        }
+        ranges.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut new = Self::default();
+        for (_, _, a, b) in ranges {
+            for i in a..b {
+                let t = self.part(i);
+                new.push(
+                    if t.trim().is_empty() {
+                        " "
+                    } else {
+                        t.trim_end()
+                    },
+                    self.spans[i].2,
+                )
+            }
+        }
+        new.truncated = self.truncated;
+        *self = new;
+    }
 }

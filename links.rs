@@ -81,6 +81,11 @@ impl Reader {
         self.page_number(a.first()?.as_reference().ok()?)
     }
     pub fn link(&self, [x, y]: [f32; 2]) -> Option<i32> {
+        let [x, y] = if self.external {
+            crate::text::rotate([x, y], self.dim, (360 - self.pdf.rotation) % 360)
+        } else {
+            [x, y]
+        };
         let (x, y) = (x + self.left, self.top - y);
         let ann = self
             .doc

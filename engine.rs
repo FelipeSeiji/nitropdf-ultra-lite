@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use crate::cache::Cache;
 use lopdf::{content::Content, Dictionary as Dict, Document as Doc, Object as O, ObjectId as Id};
+use std::{cell::RefCell, rc::Rc};
 use std::{
     collections::HashMap as Map,
     ffi::{c_void, CString},
@@ -34,7 +36,10 @@ fn inherited<'a>(doc: &'a Doc, id: Id, key: &[u8]) -> Option<&'a O> {
     }
     None
 }
+type Glyph = ([i32; 6], Vec<u8>);
 struct Font {
+    glyphs: RefCell<Cache<(u16, i32), Glyph>>,
+
     face: Face,
     _bytes: Vec<u8>,
     names: Map<u8, CString>,
@@ -152,6 +157,7 @@ impl Font {
             return None;
         }
         Some(Font {
+            glyphs: RefCell::new(Cache::new(48 * 1024)),
             face,
             _bytes: bytes,
             names,
@@ -171,10 +177,18 @@ pub struct Pdf {
     pub pages: Vec<Id>,
     pub id: Id,
     pub top: f32,
-    jpeg: crate::cache::Images,
+    jpeg: Rc<crate::cache::Images>,
+    faces: Rc<RefCell<Cache<Id, Font>>>,
+    flate: Rc<RefCell<Option<Flate>>>,
     pub left: f32,
     ops: Vec<crate::expand::Command>,
-    fonts: Map<Vec<u8>, Font>,
+    fonts: Map<Vec<u8>, Rc<Font>>,
+}
+struct Flate {
+    id: Id,
+    decoder: flate2::read::ZlibDecoder<std::io::Cursor<Vec<u8>>>,
+    next: usize,
+    row: Vec<u8>,
 }
 struct Canvas<'a> {
     out: &'a mut [u32],
@@ -230,7 +244,16 @@ impl Canvas<'_> {
     fn point(&self, a: f32, b: f32) -> (f32, f32) {
         (a * self.s - self.x, self.y - b * self.s)
     }
-    fn text(&mut self, f: &Font, c: u16, sz: f32, x: f32, y: f32, color: u32) -> Option<f32> {
+    fn text(
+        &mut self,
+        f: &Font,
+        c: u16,
+        sz: f32,
+        x: f32,
+        y: f32,
+        color: u32,
+        metrics: bool,
+    ) -> Option<f32> {
         let (px, py) = self.point(x, y);
         let scale = sz * self.s;
         let advance = f
@@ -239,6 +262,9 @@ impl Canvas<'_> {
             .copied()
             .or(f.cid.then_some(f.default_width))
             .map(|v| v * sz);
+        if metrics && advance.is_some() {
+            return advance;
+        }
         if advance.is_some()
             && (py < -scale * 2.
                 || py > self.h as f32 + scale * 2.
@@ -247,34 +273,58 @@ impl Canvas<'_> {
         {
             return advance;
         }
-        let mut m = [0; 6];
-        let mut p = std::ptr::null();
-        let name = f
-            .names
-            .get(&(c as u8))
-            .map_or(std::ptr::null(), |v| v.as_ptr());
-        if unsafe {
-            glyph(
-                f.face,
-                if f.cid {
-                    let i = 2 * c as usize;
-                    let gid = if f.gids.is_empty() {
-                        c
+        let size = (scale * 64.).clamp(1., 131072.) as i32;
+        let key = (c, if metrics { -size } else { size });
+        let cached = f.glyphs.borrow_mut().get(&key);
+        let glyph_data = if let Some(hit) = cached {
+            hit
+        } else {
+            let mut m = [0; 6];
+            let mut p = std::ptr::null();
+            let name = f
+                .names
+                .get(&(c as u8))
+                .map_or(std::ptr::null(), |v| v.as_ptr());
+            if unsafe {
+                glyph(
+                    f.face,
+                    if f.cid {
+                        let i = 2 * c as usize;
+                        let gid = if f.gids.is_empty() {
+                            c
+                        } else {
+                            u16::from_be_bytes(f.gids.get(i..i + 2)?.try_into().ok()?)
+                        };
+                        -1 - gid as i32
                     } else {
-                        u16::from_be_bytes(f.gids.get(i..i + 2)?.try_into().ok()?)
-                    };
-                    -1 - gid as i32
-                } else {
-                    c as i32
-                },
-                name,
-                (scale * 64.).clamp(1., 131072.) as i32,
-                m.as_mut_ptr(),
-                &mut p,
-            )
-        } == 0
-        {
-            return None;
+                        c as i32
+                    },
+                    name,
+                    if metrics { -size } else { size },
+                    m.as_mut_ptr(),
+                    &mut p,
+                )
+            } == 0
+            {
+                return None;
+            }
+
+            let len = (m[3] as usize).checked_mul(m[4] as usize)?;
+            let bitmap = if len == 0 {
+                vec![]
+            } else {
+                if p.is_null() || len > 32 << 20 {
+                    return None;
+                }
+                unsafe { std::slice::from_raw_parts(p, len) }.to_vec()
+            };
+            let v = Rc::new((m, bitmap));
+            f.glyphs.borrow_mut().insert(key, v.clone(), len + 32);
+            v
+        };
+        let m = glyph_data.0;
+        if metrics {
+            return Some(m[5] as f32 / 64. / self.s);
         }
         let [l, t, w, h, stride, adv] = m;
         let ox = (px.round() as i32).saturating_add(l);
@@ -289,7 +339,7 @@ impl Canvas<'_> {
                 if xx >= self.w {
                     continue;
                 }
-                let a = unsafe { *p.add(j as usize * stride as usize + i as usize) } as u32;
+                let a = glyph_data.1[j as usize * stride as usize + i as usize] as u32;
                 let dst = &mut self.out[yy * self.w + xx];
                 if a == 0 {
                     continue;
@@ -319,6 +369,7 @@ impl Canvas<'_> {
         index: Option<&crate::lazy::Images>,
         id: Option<Id>,
         cache: &crate::cache::Images,
+        flate: &RefCell<Option<Flate>>,
     ) -> Option<()> {
         let d = &st.dict;
         let mut iw = num(get(doc, d, b"Width")?)? as usize;
@@ -357,6 +408,31 @@ impl Canvas<'_> {
         let filter = get(doc, d, b"Filter")
             .map(|o| o.as_name().unwrap_or(b"?"))
             .unwrap_or(b"");
+        let mut state = flate.borrow_mut();
+        let mut resume = None;
+        if filter == b"FlateDecode"
+            && !d.has(b"DecodeParms")
+            && !st.content.is_empty()
+            && st.content.len() <= 512 * 1024
+        {
+            if let Some(id) = id {
+                let first = ((0.5 - y) / (e * self.s) * ih as f32).max(0.) as usize;
+                if state
+                    .as_ref()
+                    .is_none_or(|f| f.id != id || f.next > first + 1)
+                {
+                    *state = Some(Flate {
+                        id,
+                        decoder: flate2::read::ZlibDecoder::new(std::io::Cursor::new(
+                            st.content.clone(),
+                        )),
+                        next: 0,
+                        row: vec![0; iw * channels],
+                    });
+                }
+                resume = state.as_mut();
+            }
+        }
         let cached;
         let mut src: Box<dyn Read> = match filter {
             b"FlateDecode" => {
@@ -430,10 +506,19 @@ impl Canvas<'_> {
             if k < 0. || k >= ih as f32 {
                 continue;
             }
-            while read <= k as usize {
-                src.read_exact(&mut row).ok()?;
-                read += 1
-            }
+            let row = if let Some(f) = resume.as_deref_mut() {
+                while f.next <= k as usize {
+                    f.decoder.read_exact(&mut f.row).ok()?;
+                    f.next += 1;
+                }
+                &f.row
+            } else {
+                while read <= k as usize {
+                    src.read_exact(&mut row).ok()?;
+                    read += 1
+                }
+                &row
+            };
             let line = &mut self.out[j * self.w..(j + 1) * self.w];
             let alpha = match &mut mask {
                 Some((mw, mh, rows)) => Some(rows.line(k as usize * *mh / ih, *mw)?),
@@ -494,19 +579,31 @@ impl Pdf {
             images: None,
             pages,
             top: 0.,
-            jpeg: crate::cache::images(),
+            jpeg: Rc::new(crate::cache::images()),
+            faces: Rc::new(RefCell::new(Cache::new(2 << 20))),
+            flate: Default::default(),
             left: 0.,
             resources: Dict::new(),
             fonts: Map::new(),
             ops: Vec::new(),
         })
     }
-    pub fn release_page(&mut self) {
-        self.fonts.clear();
-        self.ops = Vec::new();
-        self.resources = Dict::new();
-        self.doc.objects.clear();
-        self.images = None;
+    pub fn share(&mut self, p: &Self) {
+        self.jpeg = p.jpeg.clone();
+        self.faces = p.faces.clone();
+        self.flate = p.flate.clone();
+    }
+    pub fn cacheable(&self) -> bool {
+        self.ops.len() < 50000
+            && self.doc.objects.len() < 2048
+            && self
+                .doc
+                .objects
+                .values()
+                .filter_map(|o| o.as_stream().ok())
+                .map(|s| s.content.len())
+                .sum::<usize>()
+                < 4 << 20
     }
     pub fn load(&mut self, n: i32, size: &mut [f32; 2]) -> bool {
         self.prepare(n, size).is_some()
@@ -603,7 +700,25 @@ impl Pdf {
                 ) {
                     return None;
                 }
-                self.fonts.insert(name.clone(), Font::read(doc, d)?);
+                let key = f.as_reference().ok();
+                let cached = key.and_then(|k| self.faces.borrow_mut().get(&k));
+                let font = if let Some(v) = cached {
+                    v
+                } else {
+                    let v = Rc::new(Font::read(doc, d)?);
+                    if let Some(k) = key {
+                        self.faces.borrow_mut().insert(
+                            k,
+                            v.clone(),
+                            v._bytes.capacity()
+                                + v.gids.capacity()
+                                + v.widths.capacity() * 16
+                                + 65536,
+                        );
+                    }
+                    v
+                };
+                self.fonts.insert(name.clone(), font);
             }
         }
         Some(())
@@ -618,6 +733,7 @@ impl Pdf {
     pub fn layout(&self) -> Option<crate::text::Layout> {
         let mut layout = crate::text::Layout::default();
         self.walk(&mut [0], 1, 0, 0, 1., Some(&mut layout))?;
+        layout.columns();
         Some(layout)
     }
     pub fn paint(&self, out: &mut [u32], w: i32, x: i32, y: i32, s: f32) -> Option<()> {
@@ -739,6 +855,7 @@ impl Pdf {
                         self.images.as_ref(),
                         id,
                         &self.jpeg,
+                        &self.flate,
                     )?;
                 }
                 "BT" => {
@@ -832,6 +949,7 @@ impl Pdf {
                                         g.tx * g.m[0] + g.m[4],
                                         (g.ty + g.rise * g.sy) * g.m[3] + g.m[5],
                                         g.color,
+                                        layout.is_some(),
                                     )? / scale
                                         + g.space
                                         + if code == 32 { g.word } else { 0. });
