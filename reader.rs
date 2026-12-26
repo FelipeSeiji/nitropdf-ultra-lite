@@ -518,14 +518,25 @@ mod tests {
         original.trailer.set("ID", vec![id.clone(), id]);
         use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
         let filter: std::sync::Arc<dyn CryptFilter> = std::sync::Arc::new(Aes128CryptFilter);
+        fn temporary_password() -> String {
+            use std::io::Read;
+            let mut bytes = [0u8; 16];
+            std::fs::File::open("/dev/urandom")
+                .unwrap()
+                .read_exact(&mut bytes)
+                .unwrap();
+            format!("{:032x}", u128::from_be_bytes(bytes))
+        }
+        let owner = temporary_password();
+        let user = temporary_password();
         let state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V4 {
             document: &original,
             encrypt_metadata: true,
             crypt_filters: std::collections::BTreeMap::from([(b"StdCF".to_vec(), filter)]),
             stream_filter: b"StdCF".to_vec(),
             string_filter: b"StdCF".to_vec(),
-            owner_password: "fixture-owner",
-            user_password: "fixture-reader",
+            owner_password: &owner,
+            user_password: &user,
             permissions: lopdf::Permissions::all(),
         })
         .unwrap();
@@ -537,7 +548,11 @@ mod tests {
         let source = crate::demand::Source::open(path_str, |retry| {
             prompts += 1;
             assert!(prompts <= 2);
-            Some(if retry { "fixture-reader" } else { "incorrect" }.to_owned())
+            Some(if retry {
+                user.clone()
+            } else {
+                "incorrect".to_owned()
+            })
         })
         .unwrap();
         assert_eq!(prompts, 2);
