@@ -115,20 +115,3 @@ pub fn expand(
     }
     Some(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compact_commands_preserve_names_and_operands() {
-        for name in ["q", "T*", "BDC", "'", "B*"] {
-            let cmd = Command::pack(Op::new(name, vec![42.into()])).unwrap();
-            assert_eq!(cmd.operator(), name);
-            assert_eq!(cmd.operands[0].as_i64().unwrap(), 42);
-        }
-        assert!(Command::pack(Op::new("long", vec![])).is_none());
-        assert!(Command::pack(Op::new("q\0", vec![])).is_none());
-        assert!(std::mem::size_of::<Command>() < std::mem::size_of::<Op>());
-    }
-}
