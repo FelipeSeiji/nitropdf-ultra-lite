@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+mod cache;
 mod demand;
 mod engine;
 mod expand;
 mod lazy;
+mod links;
 mod navigation;
 mod protected;
 mod reader;
+mod save;
+mod text;
+mod ui;
 mod vector;
 use std::ffi::CString;
 extern "C" {
@@ -31,21 +36,24 @@ extern "C" {
     fn finish();
 }
 fn dialog(args: &[&str]) -> Option<String> {
+    dialog_raw(args).filter(|s| !s.is_empty())
+}
+fn dialog_raw(args: &[&str]) -> Option<String> {
     let all: Vec<_> = core::iter::once("kdialog")
         .chain(args.iter().copied())
-        .map(|a| CString::new(a).unwrap())
+        .map(|a| CString::new(a.replace('\0', "�")).unwrap())
         .collect();
     let mut av: Vec<_> = all.iter().map(|v| v.as_ptr()).collect();
     av.push(core::ptr::null());
     let mut bytes = [0u8; 8192];
     let n = unsafe { ask(av.as_ptr(), bytes.as_mut_ptr(), 8192) };
-    if n <= 0 {
+    if n < 0 {
         return None;
     }
     let text = core::str::from_utf8(&bytes[..n as usize])
         .ok()?
         .trim_end_matches('\n');
-    (!text.is_empty()).then(|| text.to_string())
+    Some(text.to_string())
 }
 fn main() {
     unsafe { entry() }
@@ -103,22 +111,55 @@ unsafe fn run(
     let mut size = [0.; 2];
     let mut buf = Vec::<u32>::new();
     let mut last: Option<((i32, f32, i32, i32, i32), i32, i32, i32)> = None;
-    let mut term = String::new();
+    let mut search = ui::Search::default();
+    let history = if pdf.protected {
+        None
+    } else {
+        ui::history(path)
+    };
+    let mut resume = ui::read_pos(&history, total);
+    if let Some([page, _, _, zoom]) = resume {
+        n = page;
+        if !std::env::args().any(|s| s == "-r") {
+            dpi = zoom;
+        }
+    }
+    let mut marks: Vec<text::Rect> = vec![];
+    let mut marked = -1;
+    let mut selection = String::new();
+    let mut drag = None;
+    let mut continuous = false;
+    let mut dark = false;
+    let mut bottom = false;
+    let mut previous = 0;
+    let mut last_good = None;
+
     let mut navigation = navigation::Navigation::default();
     let mut fit = false;
-    let mut hit: Option<[f32; 2]> = None;
-    'viewer: loop {
+    let mut hit = false;
+    loop {
         if loaded != n {
-            if !pdf.load(n, &mut size)
-                || size
-                    .iter()
-                    .any(|a| !a.is_finite() || *a <= 0. || *a > 10000000.)
-            {
-                return Err("Página inválida ou arquivo alterado. Para leitura integral, reabra com --compat.");
+            if marked != n {
+                marks.clear();
+                selection.clear();
+                search.next = None;
+            }
+            if !pdf.load(n, &mut size) || !valid_size(size) {
+                last = None;
+                loaded = -1;
+                resume = None;
+                if !recover(pdf, path, &mut n, previous, total) {
+                    break;
+                }
+                continue;
             }
             loaded = n;
             x = 0;
             y = 0;
+            if let Some([_, sx, sy, _]) = resume.take() {
+                x = sx;
+                y = sy;
+            }
         }
         let s = if fit {
             (ww as f32 / size[0]).min(wh as f32 / size[1])
@@ -126,17 +167,53 @@ unsafe fn run(
             dpi as f32 / 72.
         };
         let (pw, ph) = (ceilf(size[0] * s) as i32, ceilf(size[1] * s) as i32);
-        let (w, h) = (pw.min(ww).max(1), ph.min(wh).max(1));
-        if let Some([a, b]) = hit.take() {
-            x = (a * s) as i32 - w / 3;
-            y = (b * s) as i32 - h / 3;
+        let flow = continuous && !fit;
+        let (w, h) = (
+            pw.min(ww).max(1),
+            if flow && n + 1 < total {
+                wh
+            } else {
+                ph.min(wh).max(1)
+            },
+        );
+        if bottom {
+            y = if flow {
+                (ph - 96).max(0)
+            } else {
+                (ph - h).max(0)
+            };
+            bottom = false;
         }
+        if hit {
+            hit = false;
+            if let Some(&[a, b, _, _]) = marks.first() {
+                let [a, b] = text::rotate([a, b], pdf.dim, pdf.rotation);
+                x = ((a * s) as i32).saturating_sub(w / 3);
+                y = ((b * s) as i32).saturating_sub(h / 3);
+            }
+        }
+
         x = x.clamp(0, (pw - w).max(0));
-        y = y.clamp(0, (ph - h).max(0));
+        let max_y = if flow && n + 1 < total {
+            ph - 1
+        } else {
+            (ph - h).max(0)
+        };
+        y = y.clamp(0, max_y);
+        let split = flow && y + h > ph;
+        if split {
+            last = None;
+        }
         let key = (n, s, w, h, x);
         let len = w as usize * h as usize;
         if len > 33554432 {
-            return Err("Janela grande demais.");
+            dialog(&["--error", "Reduza o tamanho da janela para continuar."]);
+            match event(&mut ww, &mut wh) {
+                65472 => pdf.save(),
+                113 | 65307 if !pdf.dirty => break,
+                _ => {}
+            }
+            continue;
         }
         // The X window holds the visible rows. Keep only a small scratch strip.
         let mut shift = 0;
@@ -160,17 +237,49 @@ unsafe fn run(
                 ptr = buf.as_mut_ptr();
             }
             ptr.write_bytes(255, needed);
-            if pdf
-                .paint(
-                    std::slice::from_raw_parts_mut(ptr, needed),
+            let out = std::slice::from_raw_parts_mut(ptr, needed);
+            let first = (ph - y - row).min(rows).max(0) as usize * w as usize;
+            let (page, tail) = out.split_at_mut(first);
+            let mut ok = pdf.paint(page, w, x, y + row, s).is_some();
+            if ok {
+                ui::overlay(
+                    page,
                     w,
                     x,
                     y + row,
                     s,
-                )
-                .is_none()
-            {
-                return Err("Conteúdo de página não suportado pelo motor.");
+                    pdf,
+                    &marks,
+                    !selection.is_empty(),
+                    dark,
+                );
+            }
+            if ok && !tail.is_empty() {
+                tail.fill(0xff24292e);
+                let mut dim = [0.; 2];
+                if pdf.load(n + 1, &mut dim) && valid_size(dim) {
+                    let start = (8 * w as usize).min(tail.len());
+                    let end = (start + ((dim[1] * s).ceil() as usize) * w as usize).min(tail.len());
+                    if end > start {
+                        let part = &mut tail[start..end];
+                        part.fill(u32::MAX);
+                        if pdf.paint(part, w, x, 0, s).is_some() {
+                            ui::overlay(part, w, x, 0, s, pdf, &[], false, dark)
+                        } else {
+                            part.fill(0xff303030)
+                        }
+                    }
+                }
+                ok = pdf.load(n, &mut size);
+            }
+            if !ok {
+                ui::cancel_frame();
+                last = None;
+                loaded = -1;
+                if !recover(pdf, path, &mut n, previous, total) {
+                    break;
+                }
+                continue;
             }
             let title = update_title.then(|| {
                 CString::new(format!(
@@ -198,12 +307,88 @@ unsafe fn run(
                 buf = Vec::new();
             }
         }
-        last = Some((key, y, ww, wh));
+        previous = n;
+        last_good = Some((n, x, y, dpi));
+        last = if split { None } else { Some((key, y, ww, wh)) };
         let k = event(&mut ww, &mut wh);
         if k == 2 {
             last = None;
         }
         match k {
+            65480 => ui::fullscreen(),
+            100 => {
+                dark = !dark;
+                last = None;
+            }
+            118 => {
+                continuous = !continuous;
+                fit = false;
+                last = None;
+            }
+            116 => {
+                pdf.turn = (pdf.turn + 90) % 360;
+                loaded = -1;
+                last = None;
+            }
+            98 => {
+                if let Some(i) = pdf.outline() {
+                    if (0..total).contains(&i) {
+                        n = i;
+                        y = 0;
+                    }
+                }
+            }
+            300016 => ui::print(path, pdf),
+            300003 => ui::copy(&selection),
+            300001 => {
+                if let Some(l) = search.layout(pdf, n) {
+                    selection = l.text.clone();
+                    marks = l.all();
+                    marked = n;
+                    last = None;
+                }
+            }
+            100001 => drag = Some(ui::pointer()),
+            200001 => {
+                let Some(a) = drag.take() else { continue };
+                let b = ui::pointer();
+                let pos = |[mx, my]: [i32; 2]| {
+                    text::rotate(
+                        [
+                            (mx - (ww - w) / 2 + x) as f32 / s,
+                            (my - (wh - h) / 2 + y) as f32 / s,
+                        ],
+                        size,
+                        (360 - pdf.rotation) % 360,
+                    )
+                };
+                marks.clear();
+                selection.clear();
+                last = None;
+                if split && b[1] + y >= ph {
+                    n += 1;
+                    continue;
+                }
+                if (a[0] - b[0]).abs() + (a[1] - b[1]).abs() < 4 {
+                    if let Some(i) = pdf.link(pos(b)) {
+                        n = i;
+                        y = 0;
+                    }
+                } else {
+                    let (a, b) = (pos(a), pos(b));
+                    if let Some((v, r)) = search.layout(pdf, n).and_then(|l| l.select(a, b)) {
+                        marks = r;
+                        selection = v;
+                        marked = n;
+                    }
+                }
+            }
+            65307 if !marks.is_empty() => {
+                marks.clear();
+                selection.clear();
+                last = None;
+            }
+
             113 | 65307 => {
                 if !pdf.dirty||dialog(&["--inputbox","Alterações não salvas. Digite SAIR para descartar ou cancele e pressione F3."]).as_deref()==Some("SAIR"){break}
             }
@@ -220,16 +405,17 @@ unsafe fn run(
             65367 => n = total - 1,
             65362 | 100004 => {
                 if y == 0 {
+                    bottom = n > 0;
                     n = (n - 1).max(0)
                 } else {
                     y -= 96 * navigation.batch(k, 1 + (y - 1) / 96)
                 }
             }
             65364 | 100005 => {
-                if y + h >= ph {
+                if y >= max_y || (flow && y + 96 >= ph) {
                     n = (n + 1).min(total - 1)
                 } else {
-                    y += 96 * navigation.batch(k, 1 + (ph - h - y - 1) / 96)
+                    y += 96 * navigation.batch(k, if flow { 1 } else { 1 + (max_y - y - 1) / 96 })
                 }
             }
             65361 | 100006 => x -= 120 * navigation.batch(k, 64),
@@ -257,36 +443,108 @@ unsafe fn run(
                 }
             }
             47 | 114 => {
-                if k == 47 || term.is_empty() {
-                    let Some(v) = dialog(&["--inputbox", "Pesquisar texto"]) else {
-                        continue;
-                    };
-                    term = v.to_lowercase();
-                }
-
-                let mut xy = [0.; 2];
-                for j in 0..total {
-                    let i =
-                        (n as i64 + j as i64 + (k == 114) as i64).rem_euclid(total as i64) as i32;
-                    let Some(found) = pdf.find_lowercase(i, &term, &mut xy) else {
-                        dialog(&["--error", "Falha ao ler uma página durante a pesquisa."]);
-                        continue 'viewer;
-                    };
-                    if found {
-                        hit = Some(xy);
-                        n = i;
-                        break;
-                    }
-                }
-                if hit.is_none() {
-                    dialog(&["--msgbox", "Texto não encontrado."]);
+                last = None;
+                if let Some((i, r)) = search.find(pdf, n, k == 47) {
+                    marks = r;
+                    marked = i;
+                    selection.clear();
+                    hit = true;
+                    n = i;
                 }
             }
             65470 => {
-                dialog(&["--msgbox","N / P ou PgDown / PgUp   •   mudar página\nSetas ou roda   •   rolar\n+ / − ou Ctrl + roda   •   zoom\nF   •   ajustar à janela      0   •   96 dpi\nG   •   ir à página      Home / End   •   início / fim\n/   •   pesquisar      R   •   próxima página com resultado\nF2 editar campos   •   F3 salvar cópia\nQ ou Esc   •   sair"]);
+                dialog(&[
+                    "--msgbox",
+                    "N / P ou PgDown / PgUp   •   mudar página
+Setas ou roda   •   rolar     V   •   rolagem contínua
++ / − ou Ctrl + roda   •   zoom      F   •   ajustar      0   •   96 dpi
+G   •   ir à página      Home / End   •   início / fim
+B   •   marcadores      T   •   girar      D   •   inverter cores
+/   •   pesquisar      R   •   próxima ocorrência      Esc   •   cancelar
+Arrastar   •   selecionar      Ctrl+A   •   página      Ctrl+C   •   copiar
+F2   •   editar      F3   •   salvar cópia      Ctrl+P   •   imprimir original
+F11   •   tela cheia      Q   •   sair",
+                ]);
             }
             _ => {}
         }
     }
+    if let Some((i, x, y, z)) = last_good {
+        ui::write_pos(&history, i, x, y, z);
+    }
     Ok(())
+}
+fn valid_size(size: [f32; 2]) -> bool {
+    size.iter()
+        .all(|a| a.is_finite() && *a > 0. && *a <= 10000000.)
+}
+fn recover(pdf: &mut reader::Reader, path: &str, n: &mut i32, prev: i32, total: i32) -> bool {
+    loop {
+        let prompt = format!(
+            "Não foi possível exibir a página {}. Verifique se o arquivo mudou. {}",
+            *n + 1,
+            if pdf.dirty {
+                "Há alterações pendentes."
+            } else {
+                ""
+            }
+        );
+        let action = dialog(&[
+            "--menu",
+            &prompt,
+            "1",
+            "Voltar à última página exibida",
+            "2",
+            "Avançar",
+            "3",
+            "Página anterior",
+            "4",
+            "Salvar uma cópia das alterações",
+            "5",
+            "Abrir original em outra janela no modo integral",
+            "6",
+            "Sair",
+        ]);
+        match action.as_deref() {
+            Some("1") => {
+                *n = prev;
+                return true;
+            }
+            Some("2") if *n + 1 < total => {
+                *n += 1;
+                return true;
+            }
+            Some("3") if *n > 0 => {
+                *n -= 1;
+                return true;
+            }
+            Some("4") => pdf.save(),
+            Some("5") => {
+                if std::env::current_exe()
+                    .and_then(|exe| {
+                        std::process::Command::new(exe)
+                            .args(["--compat", path])
+                            .spawn()
+                    })
+                    .is_ok()
+                {
+                    if !pdf.dirty {
+                        return false;
+                    }
+                } else {
+                    dialog(&["--error", "Falha ao abrir outra janela."]);
+                }
+            }
+            Some("6") | None => {
+                if !pdf.dirty
+                    || dialog(&["--inputbox", "Digite SAIR para descartar as alterações."])
+                        .as_deref()
+                        == Some("SAIR")
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
 }

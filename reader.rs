@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use crate::{dialog, engine::Pdf};
 use lopdf::{Dictionary, Document, Object as O, ObjectId as Id};
-use std::os::unix::fs::OpenOptionsExt;
+
 fn password(retry: bool) -> Option<String> {
     dialog(&[
         "--password",
@@ -14,12 +14,14 @@ fn password(retry: bool) -> Option<String> {
 }
 pub struct Reader {
     pub pdf: Pdf,
-    source: Option<crate::demand::Source>,
-    current: i32,
+    pub(crate) source: Option<std::sync::Arc<crate::demand::Source>>,
+    pub(crate) current: i32,
     pub count: i32,
     pub dirty: bool,
-    rotation: i32,
-    dim: [f32; 2],
+    pub rotation: i32,
+    pub turn: i32,
+    scratch: std::cell::RefCell<Vec<u32>>,
+    pub dim: [f32; 2],
 }
 impl std::ops::Deref for Reader {
     type Target = Pdf;
@@ -193,7 +195,7 @@ impl Reader {
         };
         let mut reader = Self::from_pdf(pdf);
         reader.count = source.count;
-        reader.source = Some(source);
+        reader.source = Some(source.into());
         Some(reader)
     }
     pub fn compatible(path: &str) -> Option<Self> {
@@ -219,6 +221,8 @@ impl Reader {
             pdf,
             dirty: false,
             rotation: 0,
+            turn: 0,
+            scratch: Default::default(),
             dim: [0.; 2],
         }
     }
@@ -236,7 +240,7 @@ impl Reader {
             if !source.valid() {
                 return false;
             }
-            if n != self.current {
+            if n != self.current || self.pdf.doc.objects.is_empty() {
                 self.pdf.release_page();
                 let Some(pdf) = source.page(n) else {
                     return false;
@@ -252,7 +256,7 @@ impl Reader {
             return false;
         }
         self.dim = *size;
-        self.rotation = self.pdf.rotation;
+        self.rotation = (self.pdf.rotation + self.turn) % 360;
         if self.rotation % 180 != 0 {
             size.swap(0, 1)
         }
@@ -275,7 +279,9 @@ impl Reader {
             out.reverse();
             return Some(());
         }
-        let mut buf = vec![u32::MAX; out.len()];
+        let mut buf = self.scratch.borrow_mut();
+        buf.resize(out.len(), u32::MAX);
+        buf.fill(u32::MAX);
         self.pdf.paint(&mut buf, rw, u, v, s)?;
         for j in 0..h {
             for i in 0..w {
@@ -291,7 +297,11 @@ impl Reader {
         if !f.editable || self.pdf.protected {
             return None;
         }
+        if self.source.as_ref().is_some_and(|s| !s.valid()) {
+            return None;
+        }
         let doc = &mut self.pdf.doc;
+        let original = [f.widget, f.field].map(|id| (id, doc.objects.get(&id).cloned()));
         let val = if let Some(on) = f.button {
             let state = match value {
                 "1" => on,
@@ -318,7 +328,14 @@ impl Reader {
             .ok()?
             .set("V", val);
         if let Some(source) = &mut self.source {
-            source.record(doc, f.widget, f.field)?;
+            if source.record(doc, f.widget, f.field).is_none() {
+                for (id, o) in original {
+                    if let Some(o) = o {
+                        doc.objects.insert(id, o);
+                    }
+                }
+                return None;
+            }
         } else if let Ok(root) = doc.trailer.get(b"Root").and_then(O::as_reference) {
             let form = doc
                 .get_dictionary(root)
@@ -344,15 +361,6 @@ impl Reader {
         self.dirty = true;
         Some(())
     }
-    pub fn find_lowercase(&self, i: i32, term: &str, xy: &mut [f32; 2]) -> Option<bool> {
-        let Some(source) = &self.source else {
-            return Some(self.pdf.find_lowercase(i, term, xy));
-        };
-        if i == self.current {
-            return Some(self.pdf.find_lowercase(0, term, xy));
-        }
-        Some(source.page(i)?.find_lowercase(0, term, xy))
-    }
     pub fn edit(&mut self) {
         if self.pdf.protected {
             dialog(&["--msgbox", "PDF protegido aberto somente para leitura."]);
@@ -370,9 +378,18 @@ impl Reader {
             } else {
                 ""
             };
-            if let Some(v) = dialog(&[
+            if let Some(v) = crate::dialog_raw(&[
                 "--inputbox",
                 &format!("Campo {}{} — cancelar para pular", f.name, suffix),
+                if f.button.is_some() {
+                    if f.value.is_empty() {
+                        "0"
+                    } else {
+                        "1"
+                    }
+                } else {
+                    &f.value
+                },
             ]) {
                 changed |= self.change(f, &v).is_some()
             }
@@ -399,13 +416,7 @@ impl Reader {
             index.restore(&mut self.pdf.doc)?;
             self.pdf.images = None;
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
-        self.pdf.doc.save_to(&mut file)?;
-        file.sync_all()?;
+        crate::save::publish(path, |file| self.pdf.doc.save_to(file).map(|_| ()))?;
         self.dirty = false;
         Ok(())
     }
@@ -417,5 +428,41 @@ impl Reader {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    use lopdf::{dictionary, Stream};
+    #[test]
+    fn positions_rotation_links_and_recovery() {
+        let mut doc = Document::new();
+        let pages = doc.new_object_id();
+        let stream = doc.add_object(Stream::new(
+            dictionary! {},
+            b"0 1 1 0 k BT /F 18 Tf 60 700 Td (Teste) Tj 0 -500 Td (Teste) Tj ET".to_vec(),
+        ));
+        let bad = doc.add_object(Stream::new(dictionary! {}, b"1 bogus".to_vec()));
+        let second = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>pages,"Contents"=>bad});
+        let link=doc.add_object(dictionary!{"Type"=>"Annot","Subtype"=>"Link","Rect"=>vec![50.into(),690.into(),150.into(),730.into()],"Dest"=>vec![second.into(),"Fit".into()]});
+        let first=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>pages,"Contents"=>stream,"Annots"=>vec![link.into()],"Resources"=>dictionary!{"Font"=>dictionary!{"F"=>dictionary!{"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica","Encoding"=>"WinAnsiEncoding"}}}});
+        doc.objects.insert(pages,dictionary!{"Type"=>"Pages","Kids"=>vec![first.into(),second.into()],"Count"=>2,"MediaBox"=>vec![0.into(),0.into(),600.into(),800.into()]}.into());
+        let root = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+        doc.trailer.set("Root", root);
+        let mut r = Reader::from_pdf(Pdf::from_doc(doc, false).unwrap());
+        let mut size = [0.; 2];
+        assert!(r.load(0, &mut size));
+        let layout = r.layout().unwrap();
+        let (next, marks) = layout.find("teste", 0).unwrap();
+        assert_eq!(marks.len(), 5);
+        assert_eq!(marks[0][0], 60.);
+        assert!(layout.find("teste", next).unwrap().1[0][1] > 570.);
+        assert_eq!(r.link([70., 100.]), Some(1));
+        r.turn = 90;
+        assert!(r.load(0, &mut size));
+        assert_eq!(size, [800., 600.]);
+        assert!(!r.load(1, &mut size));
+        assert!(r.load(0, &mut size));
     }
 }

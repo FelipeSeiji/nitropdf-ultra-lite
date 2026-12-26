@@ -15,10 +15,10 @@ use std::{
 mod incremental;
 
 pub struct Source {
-    trailer: Dictionary,
+    pub(crate) trailer: Dictionary,
     previous: u64,
     state: Option<lopdf::EncryptionState>,
-    changes: BTreeMap<Id, O>,
+    changes: std::sync::RwLock<BTreeMap<Id, O>>,
     file: File,
     stamp: crate::lazy::Stamp,
     entries: BTreeMap<u32, Entry>,
@@ -174,7 +174,7 @@ impl Source {
             previous,
             trailer: metadata,
             state: None,
-            changes: BTreeMap::new(),
+            changes: Default::default(),
             file,
             stamp: initial,
             entries,
@@ -230,11 +230,11 @@ impl Source {
         stamp(&self.file).ok() == Some(self.stamp)
     }
 
-    fn object(&self, id: Id, depth: usize) -> Option<O> {
+    pub(crate) fn object(&self, id: Id, depth: usize) -> Option<O> {
         if depth > 12 {
             return None;
         }
-        if let Some(value) = self.changes.get(&id) {
+        if let Some(value) = self.changes.read().ok()?.get(&id) {
             return Some(value.clone());
         }
         let pos = match *self.entries.get(&id.0)? {

@@ -2,10 +2,7 @@
 //! Copy the source in bounded chunks, then append just the revised dictionaries.
 use super::*;
 use lopdf::content::{Content, Operation};
-use std::{
-    io::{self, Seek, Write},
-    os::unix::fs::OpenOptionsExt,
-};
+use std::io::{self, Seek, Write};
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Documento inválido ou alterado")
@@ -25,7 +22,7 @@ fn dictionary(file: &mut File, object: &O) -> io::Result<()> {
 }
 
 impl Source {
-    pub fn record(&mut self, doc: &Document, widget: Id, field: Id) -> Option<()> {
+    pub fn record(&self, doc: &Document, widget: Id, field: Id) -> Option<()> {
         if self.state.is_some() || !self.valid() {
             return None;
         }
@@ -38,8 +35,9 @@ impl Source {
                 return None;
             }
         }
+        let mut changes = self.changes.write().ok()?;
         for id in [widget, field] {
-            self.changes.insert(id, doc.objects.get(&id)?.clone());
+            changes.insert(id, doc.objects.get(&id)?.clone());
         }
         Some(())
     }
@@ -61,22 +59,14 @@ impl Source {
     }
 
     pub fn save_copy(&self, path: &str) -> io::Result<()> {
-        if self.state.is_some() || self.changes.is_empty() || !self.valid() {
+        if self.state.is_some()
+            || self.changes.read().map_err(|_| invalid())?.is_empty()
+            || !self.valid()
+        {
             return Err(invalid());
         }
         let appearance = self.appearances().ok_or_else(invalid)?;
-        let mut output = File::options()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
-        let result = self
-            .write_revision(&mut output, appearance)
-            .and_then(|_| output.sync_all());
-        if result.is_err() {
-            let _ = std::fs::remove_file(path);
-        }
-        result
+        crate::save::publish(path, |file| self.write_revision(file, appearance))
     }
 
     fn write_revision(&self, file: &mut File, appearance: Option<(Id, O)>) -> io::Result<()> {
@@ -95,6 +85,8 @@ impl Source {
         let mut refs = BTreeMap::new();
         for (&(num, generation), object) in self
             .changes
+            .read()
+            .map_err(|_| invalid())?
             .iter()
             .chain(appearance.iter().map(|(id, obj)| (id, obj)))
         {

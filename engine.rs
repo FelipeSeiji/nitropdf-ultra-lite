@@ -170,8 +170,9 @@ pub struct Pdf {
     pub protected: bool,
     pub pages: Vec<Id>,
     pub id: Id,
-    top: f32,
-    left: f32,
+    pub top: f32,
+    jpeg: crate::cache::Images,
+    pub left: f32,
     ops: Vec<crate::expand::Command>,
     fonts: Map<Vec<u8>, Font>,
 }
@@ -317,6 +318,7 @@ impl Canvas<'_> {
         m: [f32; 6],
         index: Option<&crate::lazy::Images>,
         id: Option<Id>,
+        cache: &crate::cache::Images,
     ) -> Option<()> {
         let d = &st.dict;
         let mut iw = num(get(doc, d, b"Width")?)? as usize;
@@ -355,6 +357,7 @@ impl Canvas<'_> {
         let filter = get(doc, d, b"Filter")
             .map(|o| o.as_name().unwrap_or(b"?"))
             .unwrap_or(b"");
+        let cached;
         let mut src: Box<dyn Read> = match filter {
             b"FlateDecode" => {
                 if d.has(b"DecodeParms") {
@@ -382,7 +385,18 @@ impl Canvas<'_> {
                     .ok()?;
                 iw = sw as usize;
                 ih = sh as usize;
-                Box::new(std::io::Cursor::new(dec.decode().ok()?))
+                let key = id.map(|i| (i, iw, ih));
+                let hit = key.and_then(|k| cache.borrow_mut().get(&k));
+                cached = if let Some(v) = hit {
+                    v
+                } else {
+                    let v = std::rc::Rc::new(dec.decode().ok()?);
+                    if let Some(k) = key {
+                        cache.borrow_mut().insert(k, v.clone(), v.capacity());
+                    }
+                    v
+                };
+                Box::new(std::io::Cursor::new(cached.as_slice()))
             }
             b"" => input,
             _ => return None,
@@ -466,6 +480,8 @@ struct State<'a> {
     m: [f32; 6],
     space: f32,
     word: f32,
+    rise: f32,
+    hscale: f32,
 }
 impl Pdf {
     pub fn from_doc(doc: Doc, protected: bool) -> Option<Self> {
@@ -478,6 +494,7 @@ impl Pdf {
             images: None,
             pages,
             top: 0.,
+            jpeg: crate::cache::images(),
             left: 0.,
             resources: Dict::new(),
             fonts: Map::new(),
@@ -569,10 +586,10 @@ impl Pdf {
                         }
                     }
                 }
-                "q" | "Q" | "cm" | "Tf" | "Td" | "TD" | "T*" | "Tc" | "Tw" | "TL" | "TJ" | "Tj"
-                | "'" | "ET" | "g" | "G" | "rg" | "RG" | "m" | "l" | "c" | "v" | "y" | "re"
-                | "h" | "w" | "j" | "J" | "d" | "S" | "s" | "f" | "F" | "f*" | "b" | "b*" | "B"
-                | "B*" | "n" => {}
+                "q" | "Q" | "cm" | "Tf" | "Td" | "TD" | "T*" | "Tc" | "Tw" | "TL" | "k" | "K"
+                | "Ts" | "Tz" | "\"" | "TJ" | "Tj" | "'" | "ET" | "g" | "G" | "rg" | "RG" | "m"
+                | "l" | "c" | "v" | "y" | "re" | "h" | "w" | "j" | "J" | "d" | "S" | "s" | "f"
+                | "F" | "f*" | "b" | "b*" | "B" | "B*" | "n" => {}
                 _ => return None,
             }
         }
@@ -598,13 +615,36 @@ impl Pdf {
         let d = get(doc, group, key)?.as_dict().ok()?;
         Some([b"ca", b"CA"].map(|k| get(doc, d, k).and_then(num).map(f64::from)))
     }
-    pub fn find_lowercase(&self, i: i32, t: &str, xy: &mut [f32; 2]) -> bool {
-        *xy = [0., 0.];
-        self.doc
-            .extract_text(&[i as u32 + 1])
-            .is_ok_and(|v| v.to_lowercase().contains(t))
+    pub fn layout(&self) -> Option<crate::text::Layout> {
+        let mut layout = crate::text::Layout::default();
+        self.walk(&mut [0], 1, 0, 0, 1., Some(&mut layout))?;
+        Some(layout)
     }
     pub fn paint(&self, out: &mut [u32], w: i32, x: i32, y: i32, s: f32) -> Option<()> {
+        self.walk(out, w, x, y, s, None)
+    }
+    fn walk(
+        &self,
+        out: &mut [u32],
+        w: i32,
+        x: i32,
+        y: i32,
+        s: f32,
+        mut layout: Option<&mut crate::text::Layout>,
+    ) -> Option<()> {
+        let mut enc = Map::new();
+        if layout.is_some() {
+            if let Some(fonts) =
+                get(&self.doc, &self.resources, b"Font").and_then(|o| o.as_dict().ok())
+            {
+                for (name, obj) in fonts.iter() {
+                    let dict = self.doc.dereference(obj).ok()?.1.as_dict().ok()?;
+                    if let Ok(e) = dict.get_font_encoding(&self.doc) {
+                        enc.insert(name.as_slice(), e);
+                    }
+                }
+            }
+        }
         let mut cv = Canvas {
             w: w as usize,
             h: out.len() / w as usize,
@@ -615,6 +655,7 @@ impl Pdf {
         };
         let mut g = State {
             alpha: [1., 1.],
+            hscale: 1.,
             m: [1., 0., 0., 1., 0., 0.],
             ..Default::default()
         };
@@ -626,35 +667,37 @@ impl Pdf {
             let args = op.operands.as_ref();
             let v = |i: usize| num(args.get(i)?);
             let code = op.operator();
-            if matches!(
-                code,
-                "q" | "Q"
-                    | "cm"
-                    | "m"
-                    | "l"
-                    | "c"
-                    | "v"
-                    | "y"
-                    | "M"
-                    | "re"
-                    | "h"
-                    | "w"
-                    | "J"
-                    | "j"
-                    | "d"
-                    | "W"
-                    | "W*"
-                    | "n"
-                    | "f"
-                    | "F"
-                    | "f*"
-                    | "S"
-                    | "s"
-                    | "b"
-                    | "b*"
-                    | "B"
-                    | "B*"
-            ) {
+            if layout.is_none()
+                && matches!(
+                    code,
+                    "q" | "Q"
+                        | "cm"
+                        | "m"
+                        | "l"
+                        | "c"
+                        | "v"
+                        | "y"
+                        | "M"
+                        | "re"
+                        | "h"
+                        | "w"
+                        | "J"
+                        | "j"
+                        | "d"
+                        | "W"
+                        | "W*"
+                        | "n"
+                        | "f"
+                        | "F"
+                        | "f*"
+                        | "S"
+                        | "s"
+                        | "b"
+                        | "b*"
+                        | "B"
+                        | "B*"
+                )
+            {
                 values.clear();
                 for a in args {
                     if let Ok(ar) = a.as_array() {
@@ -681,6 +724,7 @@ impl Pdf {
                         b * v(4)? + d * v(5)? + f,
                     ];
                 }
+                "Do" if layout.is_some() => continue,
                 "Do" => {
                     let res = &self.resources;
                     let objs = get(&self.doc, res, b"XObject")?.as_dict().ok()?;
@@ -694,6 +738,7 @@ impl Pdf {
                         g.m,
                         self.images.as_ref(),
                         id,
+                        &self.jpeg,
                     )?;
                 }
                 "BT" => {
@@ -722,6 +767,23 @@ impl Pdf {
                     g.tx = g.lx;
                     g.ty = v(5)?;
                 }
+                "k" | "K" => {
+                    let k = v(3)?;
+                    let rgb = u32::from_be_bytes([0, 1, 2, 3].map(|i| {
+                        if i == 0 {
+                            0
+                        } else {
+                            ((1. - v(i - 1).unwrap_or(0.) - k).clamp(0., 1.) * 255.) as u8
+                        }
+                    }));
+                    if code == "k" {
+                        g.color = rgb
+                    } else {
+                        g.stroke = rgb
+                    }
+                }
+                "Tz" => g.hscale = v(0)? / 100.,
+                "Ts" => g.rise = v(0)?,
                 "TL" => g.leading = v(0)?,
                 "Tc" => g.space = v(0)?,
                 "Tw" => g.word = v(0)?,
@@ -729,8 +791,12 @@ impl Pdf {
                     g.tx = g.lx;
                     g.ty -= g.sy * g.leading;
                 }
-                "TJ" | "Tj" | "'" => {
-                    if code == "'" {
+                "TJ" | "Tj" | "'" | "\"" => {
+                    if code == "\"" {
+                        g.word = v(0)?;
+                        g.space = v(1)?;
+                    }
+                    if code == "'" || code == "\"" {
                         g.tx = g.lx;
                         g.ty -= g.sy * g.leading;
                     }
@@ -738,7 +804,11 @@ impl Pdf {
                     let items = if code == "TJ" {
                         args.first()?.as_array().ok()?
                     } else {
-                        args
+                        if code == "\"" {
+                            args.get(2..)?
+                        } else {
+                            args
+                        }
                     };
                     for item in items {
                         if let Ok(text) = item.as_str() {
@@ -752,20 +822,40 @@ impl Pdf {
                                 if scale < 0.00001 {
                                     continue;
                                 }
-                                g.tx += g.sx
+                                let old = g.tx;
+                                g.tx += g.hscale
+                                    * g.sx
                                     * (cv.text(
                                         font,
                                         code,
                                         g.size * scale,
                                         g.tx * g.m[0] + g.m[4],
-                                        g.ty * g.m[3] + g.m[5],
+                                        (g.ty + g.rise * g.sy) * g.m[3] + g.m[5],
                                         g.color,
                                     )? / scale
                                         + g.space
                                         + if code == 32 { g.word } else { 0. });
+                                if let Some(l) = layout.as_deref_mut() {
+                                    let text = enc
+                                        .get(g.font)
+                                        .and_then(|e| e.bytes_to_string(unit).ok())
+                                        .unwrap_or_else(|| {
+                                            encoding_rs::WINDOWS_1252.decode(unit).0.into_owned()
+                                        });
+                                    let x = old * g.m[0] + g.m[4] - self.left;
+                                    let y = self.top - (g.ty + g.rise * g.sy) * g.m[3] - g.m[5];
+                                    let h = g.size.abs() * scale;
+                                    l.push(
+                                        &text,
+                                        crate::text::bounds(
+                                            [x, y - h * 0.82],
+                                            [g.tx * g.m[0] + g.m[4] - self.left, y + h * 0.2],
+                                        ),
+                                    );
+                                }
                             }
                         } else {
-                            g.tx -= g.sx * num(item)? * g.size / 1000.;
+                            g.tx -= g.hscale * g.sx * num(item)? * g.size / 1000.;
                         }
                     }
                 }
@@ -787,6 +877,7 @@ impl Pdf {
                         (v(2)? * 255.) as u8,
                     ])
                 }
+                "gs" if layout.is_some() => continue,
                 "gs" => {
                     self.set_mask(args.first()?.as_name().ok()?, &cv, &mut paths, g.m)?;
                     for (i, a) in self
@@ -802,7 +893,9 @@ impl Pdf {
                 _ => {}
             }
         }
-        crate::reader::draw_fields(self, cv.out, &mut paths);
+        if layout.is_none() {
+            crate::reader::draw_fields(self, cv.out, &mut paths);
+        }
         drop(paths);
         Some(())
     }

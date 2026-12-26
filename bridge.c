@@ -48,7 +48,7 @@ int start(int count){
  if(DefaultDepth(d,s)!=24||DefaultVisual(d,s)->red_mask!=0xff0000)return 0;
  win=XCreateSimpleWindow(d,DefaultRootWindow(d),0,0,1000,800,0,0,0x20252c);
  gc=DefaultGC(d,s);
- XSelectInput(d,win,ExposureMask|KeyPressMask|StructureNotifyMask|ButtonPressMask);
+ XSelectInput(d,win,ExposureMask|KeyPressMask|StructureNotifyMask|ButtonPressMask|ButtonReleaseMask);
  quit=XInternAtom(d,"WM_DELETE_WINDOW",False);
  XSetWMProtocols(d,win,&quit,1);
  XStoreName(d,win,"NitroPDF Ultra Lite");
@@ -103,6 +103,8 @@ void show(char *buf,int w,int h,int left,int top,int clear,int shift,const char 
  if(title)XStoreName(d,win,title);
  XFlush(d);
 }
+static int mx,my;static void serve(XSelectionRequestEvent *req);
+int mouse(int *y){*y=my;return mx;}
 int event(int *w,int *h){
  XEvent e;
  for(;;){
@@ -114,8 +116,10 @@ int event(int *w,int *h){
     *w=e.xconfigure.width;*h=e.xconfigure.height;return 1;
    case GraphicsExpose:if(!e.xgraphicsexpose.count)return 2;break;
    case Expose:if(!e.xexpose.count)return 2;break;
-   case ButtonPress:return 100000+e.xbutton.button+((e.xbutton.state&ControlMask)?100:0);
-   case KeyPress:return XLookupKeysym(&e.xkey,(e.xkey.state&ShiftMask)?1:0);
+   case SelectionRequest:serve(&e.xselectionrequest);break;
+   case ButtonRelease:mx=e.xbutton.x;my=e.xbutton.y;if(e.xbutton.button==1)return 200001;break;
+   case ButtonPress:mx=e.xbutton.x;my=e.xbutton.y;return 100000+e.xbutton.button+((e.xbutton.state&ControlMask)?100:0);
+   case KeyPress:if((e.xkey.state&ControlMask)&&XLookupKeysym(&e.xkey,0)==97)return 300001;if((e.xkey.state&ControlMask)&&XLookupKeysym(&e.xkey,0)==99)return 300003;if((e.xkey.state&ControlMask)&&XLookupKeysym(&e.xkey,0)==112)return 300016;return XLookupKeysym(&e.xkey,(e.xkey.state&ShiftMask)?1:0);
   }
  }
 }
@@ -123,7 +127,7 @@ void finish(void){
  release_frame();
 XCloseDisplay(d);
 }
-static FT_Library ft;
+static _Thread_local FT_Library ft;
 FT_Face newface(const unsigned char *p,long len){
  FT_Face f=NULL;
  if(!ft && FT_Init_FreeType(&ft))return NULL;
@@ -163,3 +167,43 @@ int repeat_input(int key,int timeout){
  if(code!=key)return 0;
  XNextEvent(d,&e);return 1;
 }
+#include <X11/Xatom.h>
+static char *clip=NULL;
+void copy_text(const char *s){
+ free(clip);clip=strdup(s);
+ XSetSelectionOwner(d,XInternAtom(d,"CLIPBOARD",False),win,CurrentTime);
+ XFlush(d);
+}
+static void serve(XSelectionRequestEvent *req){
+ XEvent e={0};
+ e.xselection=(XSelectionEvent){.type=SelectionNotify,.display=d,.requestor=req->requestor,
+ .selection=req->selection,.target=req->target,.time=req->time,.property=None};
+ Atom utf=XInternAtom(d,"UTF8_STRING",False),targets=XInternAtom(d,"TARGETS",False);
+ Atom p=req->property?req->property:req->target;
+ if(req->target==targets){
+  Atom list[]={targets,utf};
+  XChangeProperty(d,req->requestor,p,XA_ATOM,32,PropModeReplace,(unsigned char*)list,2);
+  e.xselection.property=p;
+ }else if(clip&&req->target==utf){
+  XChangeProperty(d,req->requestor,p,utf,8,PropModeReplace,(unsigned char*)clip,strlen(clip));
+  e.xselection.property=p;
+ }
+ XSendEvent(d,req->requestor,False,0,&e);XFlush(d);
+}
+void fullscreen(void){
+ XEvent e={0};e.xclient.type=ClientMessage;e.xclient.window=win;
+ e.xclient.message_type=XInternAtom(d,"_NET_WM_STATE",False);e.xclient.format=32;
+ e.xclient.data.l[0]=2;e.xclient.data.l[1]=XInternAtom(d,"_NET_WM_STATE_FULLSCREEN",False);
+ XSendEvent(d,DefaultRootWindow(d),False,SubstructureRedirectMask|SubstructureNotifyMask,&e);XFlush(d);
+}
+static Bool escape(Display *display,XEvent *e,XPointer unused){
+ return e->type==KeyPress&&XLookupKeysym(&e->xkey,0)==0xff1b;
+}
+int progress(const char *title){
+ XEvent e;XStoreName(d,win,title);XFlush(d);
+ if(XCheckIfEvent(d,&e,escape,NULL))return 1;
+ if(XCheckTypedEvent(d,ClientMessage,&e)||XCheckTypedEvent(d,ConfigureNotify,&e)){XPutBackEvent(d,&e);return 1;}
+ while(XCheckTypedEvent(d,SelectionRequest,&e))serve(&e.xselectionrequest);
+ return 0;
+}
+void cancel_frame(void){release_frame();}
