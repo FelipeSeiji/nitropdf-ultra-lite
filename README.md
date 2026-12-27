@@ -1,5 +1,16 @@
 # NitroPDF Ultra Lite 2.4.3
 
+## Complemento opcional
+
+Requer o NitroPDF em `~/.local/bin`, KDialog e `mupdf-tools`. Para EPUB, XPS, OXPS e CBZ, o `mutool` cria um PDF temporário para leitura. Para conservar edições, use F3 para gravar em outro local. Não altera o documento original. PDFs abrem diretamente. Para reconhecimento de texto instale tesseract-ocr, tesseract-ocr-por e tesseract-ocr-eng. Use a tecla O no leitor.
+
+Depois de instalar o programa principal, execute na raiz do repositório:
+
+```sh
+install -Dm755 nitropdf-plus "$HOME/.local/bin/nitropdf-plus"
+```
+
+
 Leitor de PDF em Rust para Linux x86-64. Abre páginas sob demanda e permite pesquisar, marcar, preencher formulários e exportar cópias.
 
 [Versões publicadas](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases) · [Licença AGPL](LICENSE)
