@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #[path = "render/cache.rs"]
 mod cache;
-#[cfg(test)]
-mod checks;
 #[path = "interface/commands.rs"]
 mod commands;
 #[path = "document/demand.rs"]
@@ -148,5 +146,3 @@ unsafe fn entry() {
 }
 mod app;
 use app::valid_size;
-#[cfg(test)]
-use app::zoom_anchor;

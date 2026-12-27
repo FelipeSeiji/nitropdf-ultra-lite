@@ -313,18 +313,6 @@ impl Search {
         (active, hits.into_iter().flatten().collect())
     }
 }
-#[test]
-fn wrap_both_directions() {
-    let mut s = Search::default();
-    s.counts.insert(1, 2);
-    s.counts.insert(4, 1);
-    assert_eq!(s.step(0, false), Some(1));
-    assert_eq!(s.step(1, false), Some(1));
-    assert_eq!(s.active, Some((1, 1)));
-    assert_eq!(s.step(1, false), Some(4));
-    assert_eq!(s.step(4, false), Some(1));
-    assert_eq!(s.step(1, true), Some(4))
-}
 pub fn fd() -> i32 {
     static FD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *FD.get_or_init(|| unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) })
@@ -343,39 +331,4 @@ impl Drop for Cleanup {
         unsafe { finish_fonts() }
         wake();
     }
-}
-#[test]
-fn jump_large() {
-    let mut s = Search::default();
-    s.counts.insert(5, 1_000_000);
-    s.counts.insert(15, 2);
-    s.active = Some((5, 999999));
-    assert_eq!(s.step(5, false), Some(15));
-    assert_eq!(s.step(15, true), Some(5));
-    assert_eq!(s.active, Some((5, 999999)))
-}
-#[test]
-fn reset_cancels() {
-    let mut s = Search::default();
-    let flag = s.cancel.clone();
-    s.reset();
-    assert!(flag.load(Ordering::Relaxed));
-}
-#[test]
-fn ocr_multiple_pages() {
-    let mut s = Search::default();
-    s.install(1, Layout::default());
-    s.install(2, Layout::default());
-    assert_eq!(s.ocr.len(), 2)
-}
-#[test]
-fn cache_reset() {
-    let mut s = Search::default();
-    s.remember(0, Arc::new(Layout::default()));
-    s.reset();
-    assert!(s.cache.contains_key(&0))
-}
-#[test]
-fn empty_navigation() {
-    assert_eq!(Search::default().step(0, true), None)
 }

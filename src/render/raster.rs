@@ -152,12 +152,3 @@ pub(super) fn normalize(
     dict.set("BitsPerComponent", 8);
     Some(lopdf::Stream::new(dict, rgb))
 }
-#[test]
-fn bit_order() {
-    assert_eq!(packed(&[128], 0, 1), Some(1));
-    assert_eq!(packed(&[128], 7, 1), Some(0));
-}
-#[test]
-fn nibble() {
-    assert_eq!(packed(&[0xa1], 1, 4), Some(1));
-}

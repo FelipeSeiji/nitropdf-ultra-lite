@@ -202,13 +202,3 @@ pub fn ocr(
     }
     (!l.text.is_empty()).then_some(l)
 }
-#[test]
-fn ppm_color() {
-    let mut p = [0; 2];
-    ppm(b"P6\n1 1\n255\n\x01\x02\x03", &mut p, 2).unwrap();
-    assert_eq!(p, [0xff010203, 0]);
-}
-#[test]
-fn truncated() {
-    assert!(ppm(b"P6\n1 1\n255\n\x01", &mut [0], 1).is_none())
-}

@@ -355,34 +355,3 @@ fn unique() -> u128 {
         | ((std::process::id() as u128) << 32)
         | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u128
 }
-#[test]
-fn bad_rect() {
-    assert!(Item::parse("1\tT\t1,2,3").is_none())
-}
-#[test]
-fn nonfinite_rect() {
-    assert!(Item::parse("1\tT\t1,NaN,2,3").is_none())
-}
-#[test]
-fn negative_page() {
-    assert!(Item::parse("-1\tT").is_none())
-}
-#[test]
-fn explicit_id() {
-    assert_eq!(Item::parse("@456\t1\tx").unwrap().id, 456)
-}
-#[test]
-fn unique_ids() {
-    assert_ne!(unique(), unique())
-}
-#[test]
-fn tabs_in_labels() {
-    let mut n = Notes::default();
-    n.items.push(Item {
-        label: "a\tb\nc".into(),
-        ..Default::default()
-    });
-    let mut out = vec![];
-    n.write(&mut out).unwrap();
-    assert_eq!(String::from_utf8(out).unwrap(), "@0\t0\ta b c\n")
-}

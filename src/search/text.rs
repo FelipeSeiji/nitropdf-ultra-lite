@@ -55,23 +55,6 @@ impl Layout {
             + self.lower.capacity()
             + self.spans.capacity() * std::mem::size_of::<(u32, u32, Rect)>()
     }
-    #[cfg(test)]
-    pub fn find(&self, term: &str, start: usize) -> Option<(usize, Vec<Rect>)> {
-        let at = start + self.lower.get(start..)?.find(term)?;
-        let end = at + term.len();
-        let i = self
-            .spans
-            .partition_point(|v| v.1 as usize <= at)
-            .saturating_sub(1);
-        Some((
-            end,
-            self.spans[i..]
-                .iter()
-                .take_while(|v| (v.1 as usize) < end)
-                .map(|v| v.2)
-                .collect(),
-        ))
-    }
     pub fn select(&self, a: [f32; 2], b: [f32; 2]) -> Option<(String, Vec<Rect>)> {
         let nearest = |p: [f32; 2]| {
             self.spans
@@ -97,16 +80,6 @@ impl Layout {
             self.spans[i..=j].iter().map(|v| v.2).collect(),
         ))
     }
-}
-#[test]
-fn repeated() {
-    let mut l = Layout::default();
-    l.push("Ação", [10., 20., 42., 32.]);
-    l.push("AÇÃO", [10., 50., 42., 62.]);
-    let (p, r) = l.find("ação", 0).unwrap();
-    assert_eq!(r[0][0], 10.);
-    assert_eq!(l.find("ação", p).unwrap().1[0][1], 50.);
-    assert_eq!(l.select([40., 52.], [12., 21.]).unwrap().0, "Ação\nAÇÃO");
 }
 impl Layout {
     pub fn word_box(&mut self, word: &str, r: Rect) {

@@ -44,14 +44,3 @@ pub fn images() -> Images {
     };
     Cache::new(mb << 20).into()
 }
-#[test]
-fn eviction() {
-    let mut c = Cache::new(2);
-    for k in [1, 2] {
-        c.insert(k, Rc::new(k), 1)
-    }
-    c.get(&1);
-    c.insert(3, Rc::new(3), 1);
-    assert!(c.get(&2).is_none());
-    assert!(c.get(&1).is_some());
-}

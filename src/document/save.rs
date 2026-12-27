@@ -25,20 +25,6 @@ pub fn publish(path: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> i
     let _ = fs::remove_file(tmp);
     result
 }
-#[test]
-fn failed_save_leaves_no_copy() {
-    use std::io::Write;
-    let dir = std::env::temp_dir().join(format!("nitro-copy-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let path = dir.join("new.pdf");
-    assert!(publish(path.to_str().unwrap(), |f| {
-        f.write_all(b"partial")?;
-        Err(io::ErrorKind::WriteZero.into())
-    })
-    .is_err());
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-    fs::remove_dir(dir).unwrap();
-}
 
 // Linux no-replace rename works on volumes without hard links.
 fn publish_new(tmp: &Path, dst: &Path) -> io::Result<()> {

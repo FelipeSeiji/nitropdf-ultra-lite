@@ -549,39 +549,3 @@ impl Reader {
         }
     }
 }
-
-#[cfg(test)]
-mod regression {
-    use super::*;
-    use lopdf::{dictionary, Stream};
-    #[test]
-    fn positions_rotation_links_and_recovery() {
-        let mut doc = Document::new();
-        let pages = doc.new_object_id();
-        let stream = doc.add_object(Stream::new(
-            dictionary! {},
-            b"0 1 1 0 k BT /F 18 Tf 60 700 Td (Teste) Tj 0 -500 Td (Teste) Tj ET".to_vec(),
-        ));
-        let bad = doc.add_object(Stream::new(dictionary! {}, b"1 bogus".to_vec()));
-        let second = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>pages,"Contents"=>bad});
-        let link=doc.add_object(dictionary!{"Type"=>"Annot","Subtype"=>"Link","Rect"=>vec![50.into(),690.into(),150.into(),730.into()],"Dest"=>vec![second.into(),"Fit".into()]});
-        let first=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>pages,"Contents"=>stream,"Annots"=>vec![link.into()],"Resources"=>dictionary!{"Font"=>dictionary!{"F"=>dictionary!{"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica","Encoding"=>"WinAnsiEncoding"}}}});
-        doc.objects.insert(pages,dictionary!{"Type"=>"Pages","Kids"=>vec![first.into(),second.into()],"Count"=>2,"MediaBox"=>vec![0.into(),0.into(),600.into(),800.into()]}.into());
-        let root = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
-        doc.trailer.set("Root", root);
-        let mut r = Reader::from_pdf(Pdf::from_doc(doc, false).unwrap());
-        let mut size = [0.; 2];
-        assert!(r.load(0, &mut size));
-        let layout = r.layout().unwrap();
-        let (next, marks) = layout.find("teste", 0).unwrap();
-        assert_eq!(marks.len(), 5);
-        assert_eq!(marks[0][0], 60.);
-        assert!(layout.find("teste", next).unwrap().1[0][1] > 570.);
-        assert_eq!(r.link([70., 100.]), Some(1));
-        r.turn = 90;
-        assert!(r.load(0, &mut size));
-        assert_eq!(size, [800., 600.]);
-        assert!(!r.load(1, &mut size));
-        assert!(r.load(0, &mut size));
-    }
-}

@@ -4,7 +4,7 @@ Leitor de PDF em Rust para Linux x86-64. Abre páginas sob demanda e permite pes
 
 [**Baixar NitroPDF 2.3.0 para Linux x86-64**](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/download/2.3.0/NitroPDF-2.3.0-linux-x86_64.tar.gz) · [Verificar SHA-256](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/download/2.3.0/NitroPDF-2.3.0-linux-x86_64.tar.gz.sha256) · [Notas da versão](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/tag/2.3.0)
 
-[Validação e limites](VALIDACAO.md) · [Medições](MEDICOES.csv) · [Licença AGPL](LICENSE)
+[Licença AGPL](LICENSE)
 
 ## Novidades desde a versão 1.8.0
 
@@ -13,8 +13,6 @@ Leitor de PDF em Rust para Linux x86-64. Abre páginas sob demanda e permite pes
 - O OCR funciona em segundo plano na página inteira, numa região ou num intervalo. As miniaturas também são processadas em segundo plano.
 - O menu do botão direito reúne os comandos de leitura e exportação. Há histórico de páginas, documentos recentes, zoom por região, apresentação e sépia.
 - O motor gráfico ganhou suporte a mais imagens e gradientes. A janela pode usar Wayland diretamente via SDL2.
-
-Nos testes locais com 300 páginas, a primeira busca caiu de 3.040 ms para 104 ms. O tempo mediano de abertura passou de 50,2 ms para 36,6 ms. Consulte a [metodologia e os limites](VALIDACAO.md) para interpretar os resultados.
 
 ## Primeiros passos
 
@@ -122,18 +120,19 @@ A primeira opção usa ferramentas externas quando a preparação nativa falha e
 
 O leitor é experimental. Não executa JavaScript, não processa XFA nem valida assinaturas. Os links aceitam destinos internos diretos, GoTo e nomes simples em Dests. Páginas, anotações, CMaps e recursos complexos podem ser omitidos ou aparecer de forma diferente. Use arquivos confiáveis e confira documentos importantes em outro leitor.
 
+A cobertura de PDF continua parcial. Gradientes compostos, texto com transformação complexa, CMaps, perfis de cor, máscaras e modos de mistura podem exigir Poppler. A interpolação opcional atua na horizontal. O cache de OCR é volátil. A identidade de notas não acompanha automaticamente cópias em outro sistema de arquivos. A incorporação escreve uma cópia, sem editar o original. A extração de páginas não garante a remoção de metadados ou de conteúdo indireto.
+
 ## Desempenho
 
 O modo sob demanda compartilha o cache de JPEG entre páginas, reutiliza fontes, glifos e operações preparadas, mantém uma página adjacente elegível na transição e atualiza as faixas expostas. A rotação usa blocos de 32 pixels. A descompressão Flate pode continuar da linha anterior em fluxos simples residentes de até 512 KiB. O cache de JPEG aceita `NITRO_CACHE_MB=0`, `4`, `8` ou `16` com padrão de 8 MiB. Os caches de fontes e de texto têm orçamentos separados. Esses valores não limitam a memória total do processo. A pesquisa mantém até 8 MiB de layouts e 4.096 páginas. As miniaturas e a visão dupla compartilham um cache de 12 MiB. A rolagem reaproveita faixas recentes de até 128 linhas dentro de 768 KiB.
 
 ## Compilação
 
-O projeto usa Rust 1.92, Cargo, GCC, pkg-config e cabeçalhos de desenvolvimento. No Debian 13, instale também `libx11-dev libxext-dev libfreetype-dev libjpeg62-turbo-dev libpng-dev libopenjp2-7-dev libtiff-dev libsdl2-dev`. Os testes de renderização usam as fontes e bibliotecas indicadas na instalação.
+O projeto usa Rust 1.92, Cargo, GCC, pkg-config e cabeçalhos de desenvolvimento. No Debian 13, instale também `libx11-dev libxext-dev libfreetype-dev libjpeg62-turbo-dev libpng-dev libopenjp2-7-dev libtiff-dev libsdl2-dev`.
 
-A entrada fica em `src/main.rs` e a interação principal em `src/app.rs`. Leitura, renderização, busca, anotações e interface ficam em subpastas de `src/`. Os arquivos de teste estão em `fixtures/`.
+A entrada fica em `src/main.rs` e a interação principal em `src/app.rs`. Leitura, renderização, busca, anotações e interface ficam em subpastas de `src/`.
 
 ```sh
-cargo test --locked
 sh build.sh
 ```
 

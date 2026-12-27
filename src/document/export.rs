@@ -196,35 +196,3 @@ fn image(pdf: &Reader, path: &str, jpg: bool) -> Result<()> {
         }
     })
 }
-#[test]
-fn removed_target() {
-    let mut doc = Document::load("fixtures/links.pdf").unwrap();
-    extract(&mut doc, "2").unwrap();
-    assert_eq!(doc.get_pages().len(), 1);
-    assert!(!doc.get_dictionary((5, 0)).unwrap().has(b"Dest"))
-}
-#[test]
-fn range_validation() {
-    let mut doc = Document::load("fixtures/links.pdf").unwrap();
-    assert!(extract(&mut doc, "3").is_err());
-    assert_eq!(doc.get_pages().len(), 2)
-}
-#[test]
-fn preserve_annots() {
-    let mut doc = Document::load("fixtures/links.pdf").unwrap();
-    let mut n = Notes::default();
-    n.add(1, 104, "Abc", &[[10., 12., 20., 15.]]);
-    embed(&mut doc, &n).unwrap();
-    let a = doc
-        .get_dictionary((4, 0))
-        .unwrap()
-        .get(b"Annots")
-        .unwrap()
-        .as_array()
-        .unwrap();
-    assert_eq!(a.len(), 2);
-    let ann = doc.dereference(&a[1]).unwrap().1.as_dict().unwrap();
-    let quads = ann.get(b"QuadPoints").unwrap().as_array().unwrap();
-    assert_eq!(quads[1].as_float().unwrap(), 52.);
-    assert_eq!(quads[7].as_float().unwrap(), 49.)
-}

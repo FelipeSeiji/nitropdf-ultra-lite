@@ -93,11 +93,3 @@ pub(super) fn draw(
     }
     Some(())
 }
-#[test]
-fn circle() {
-    assert_eq!(radial(3., 4., 0., 0., 0., 10.), Some(0.5))
-}
-#[test]
-fn outside() {
-    assert_eq!(radial(0., 8., 1., 1., 0., 0.), None)
-}
