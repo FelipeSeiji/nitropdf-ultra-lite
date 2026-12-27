@@ -42,12 +42,41 @@ impl<K: Eq, V> Cache<K, V> {
     }
 }
 pub type Images = std::cell::RefCell<Cache<(lopdf::ObjectId, usize, usize), Vec<u8>>>;
+// Sample only on cache demand, never from a background timer.
+pub fn low_memory() -> bool {
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static SAMPLE: std::cell::Cell<Option<(Instant, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    SAMPLE.with(|slot| {
+        if let Some((at, low)) = slot.get() {
+            if at.elapsed() < Duration::from_secs(5) {
+                return low;
+            }
+        }
+        let low = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|line| {
+                    line.strip_prefix("MemAvailable:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<usize>()
+                        .ok()
+                })
+            })
+            .is_some_and(|kb| kb < 256 * 1024);
+        slot.set(Some((Instant::now(), low)));
+        low
+    })
+}
 pub fn images() -> Images {
     let bytes = match std::env::var("NITRO_CACHE_MB").as_deref() {
         Ok("0") => 0,
         Ok("4") => 4 << 20,
         Ok("8") => 8 << 20,
         Ok("16") => 16 << 20,
+        _ if low_memory() => 128 << 10,
         _ => 512 << 10,
     };
     Cache::new(bytes).into()

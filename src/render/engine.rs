@@ -736,7 +736,8 @@ impl Pdf {
         self.fonts.take();
     }
     pub fn cacheable(&self) -> bool {
-        self.ops.len() < 50000
+        !crate::cache::low_memory()
+            && self.ops.len() < 50000
             && self.doc.objects.len() < 2048
             && self
                 .doc

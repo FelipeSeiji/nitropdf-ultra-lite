@@ -474,8 +474,8 @@ pub(super) unsafe fn run(
                     let start = (top - 3).max(0);
                     let stop = (top + height + 3).min(rows);
                     let needed = (stop - start) as usize * w as usize;
+                    buf.clear();
                     buf.resize(needed, u32::MAX);
-                    buf.fill(u32::MAX);
                     let origin = y + start;
                     if pdf.paint(&mut buf, w, x, origin, s).is_none() {
                         ok = false;
