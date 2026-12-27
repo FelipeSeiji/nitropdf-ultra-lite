@@ -57,7 +57,14 @@ fn screen<R>(f: impl FnOnce(&mut Screen) -> R) -> R {
 }
 pub(crate) unsafe fn ask(args: *const *const i8, out: *mut u8, cap: i32) -> i32 {
     use std::os::unix::ffi::OsStrExt;
-    let mut cmd = std::process::Command::new("kdialog");
+    let picker = std::env::current_exe().ok().map(|p| p.with_file_name("nitro-dialog"));
+    let file_open = !(*args.add(1)).is_null()
+        && CStr::from_ptr(*args.add(1)).to_bytes() == b"--getopenfilename";
+    let mut cmd = match picker {
+        Some(path) if file_open && path.is_file() && std::env::var_os("DISPLAY").is_some() =>
+            std::process::Command::new(path),
+        _ => std::process::Command::new("kdialog"),
+    };
     let mut a = args.add(1);
     while !(*a).is_null() {
         cmd.arg(std::ffi::OsStr::from_bytes(CStr::from_ptr(*a).to_bytes()));
