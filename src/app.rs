@@ -71,7 +71,7 @@ pub(super) unsafe fn run(
     let mut region = 0;
     let mut presenting = None;
     let mut bar = false;
-    let mut tiles: cache::Cache<_, Vec<u32>> = cache::Cache::new(384 << 10);
+    let mut tiles: cache::Cache<_, Vec<u32>> = cache::Cache::new(128 << 10);
 
     loop {
         if manual_reload || (reload && check.elapsed().as_millis() >= 750) {
@@ -106,7 +106,7 @@ pub(super) unsafe fn run(
                         progress.clear();
                         back.clear();
                         forward.clear();
-                        tiles = cache::Cache::new(384 << 10);
+                        tiles = cache::Cache::new(128 << 10);
                         marks.clear();
                         secondary.clear();
                         extra_selection.clear();
@@ -466,7 +466,7 @@ pub(super) unsafe fn run(
             let native_x = std::env::var_os("DISPLAY").is_some()
                 && std::env::var("NITRO_WAYLAND").as_deref().unwrap_or("0") == "0";
             if native_x && shift == 0 && !split && !pdf.external && rows > 128 && !bar {
-                let stripe = (49152 / w).clamp(16, 96);
+                let stripe = (24576 / w).clamp(16, 96);
                 let mut top = 0;
                 let mut ok = true;
                 while top < rows {
@@ -1099,7 +1099,7 @@ pub(super) unsafe fn run(
             }
             65471 => {
                 pdf.edit();
-                tiles = cache::Cache::new(384 << 10);
+                tiles = cache::Cache::new(128 << 10);
                 thumbs = Default::default();
                 last = None;
             }
