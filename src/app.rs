@@ -459,104 +459,192 @@ pub(super) unsafe fn run(
         let rows = if shift == 0 { h } else { shift.abs() };
         let row = if shift > 0 { h - rows } else { 0 };
         if last.is_none() || shift != 0 || clear || last.unwrap().0 != key {
-            let needed = w as usize * rows as usize;
-            // Reserve a private buffer only if XShm is unavailable.
-            let mut ptr = pixels(w, rows, core::ptr::null_mut());
-            if ptr.is_null() {
-                buf.reserve_exact(needed);
-                ptr = buf.as_mut_ptr();
-            }
-            ptr.write_bytes(255, needed);
-            let out = std::slice::from_raw_parts_mut(ptr, needed);
-            let first = (ph - y - row).min(rows).max(0) as usize * w as usize;
-            let (page, tail) = out.split_at_mut(first);
-            let tk = (n, pdf.turn, s.to_bits(), w, x, y + row, page.len());
-            let mut ok = true;
-            if !page.is_empty() {
-                if let Some(v) = tiles.get(&tk) {
-                    page.copy_from_slice(&v)
-                } else {
-                    ok = pdf.paint(page, w, x, y + row, s).is_some();
-                    if ok && rows <= 128 && page.len() <= 524288 {
-                        tiles.insert(tk, std::rc::Rc::new(page.to_vec()), page.len() * 4)
+            // Bound the working surface of a full local redraw. Overlap a few
+            // rows for antialiasing and send only the centre of each band.
+            // Keep the original path for continuous-page boundaries, shifted
+            // redraws, external renderers, and the Wayland surface.
+            let native_x = std::env::var_os("DISPLAY").is_some()
+                && std::env::var("NITRO_WAYLAND").as_deref().unwrap_or("0") == "0";
+            if native_x && shift == 0 && !split && !pdf.external && rows > 128 && !bar {
+                let stripe = (49152 / w).clamp(16, 96);
+                let mut top = 0;
+                let mut ok = true;
+                while top < rows {
+                    let height = stripe.min(rows - top);
+                    let start = (top - 3).max(0);
+                    let stop = (top + height + 3).min(rows);
+                    let needed = (stop - start) as usize * w as usize;
+                    buf.resize(needed, u32::MAX);
+                    buf.fill(u32::MAX);
+                    let origin = y + start;
+                    if pdf.paint(&mut buf, w, x, origin, s).is_none() {
+                        ok = false;
+                        break;
                     }
-                }
-            }
-            if ok {
-                ui::overlay(page, w, x, y + row, s, pdf, notes.page(n), false, dark);
-                ui::tint(page, w, x, y + row, s, pdf, &secondary, 0xffde69, false);
-                ui::tint(
-                    page,
-                    w,
-                    x,
-                    y + row,
-                    s,
-                    pdf,
-                    &marks,
-                    if selection.is_empty() {
-                        0xff9200
-                    } else {
-                        0x53bfff
-                    },
-                    false,
-                );
-            }
-            if ok && !tail.is_empty() {
-                tail.fill(0xff24292e);
-                let mut dim = [0.; 2];
-                if pdf.load(n + 1, &mut dim) && valid_size(dim) {
-                    let offset = (y + row - ph - 8).max(0);
-                    let start =
-                        ((8 - (y + row - ph).max(0)).max(0) as usize * w as usize).min(tail.len());
-                    let end = (start
-                        + ((dim[1] * s).ceil() as usize).saturating_sub(offset as usize)
-                            * w as usize)
-                        .min(tail.len());
-                    if end > start {
-                        let part = &mut tail[start..end];
-                        part.fill(u32::MAX);
-                        if pdf.paint(part, w, x, offset, s).is_some() {
-                            ui::overlay(part, w, x, offset, s, pdf, notes.page(n + 1), false, dark);
-                            let (active, other) = search.marks(pdf, n + 1);
-                            ui::overlay(part, w, x, offset, s, pdf, &other, false, false);
-                            ui::overlay(part, w, x, offset, s, pdf, &active, false, false);
-                            ui::overlay(part, w, x, offset, s, pdf, &extra_selection, true, false)
+                    ui::overlay(&mut buf, w, x, origin, s, pdf, notes.page(n), false, dark);
+                    ui::tint(&mut buf, w, x, origin, s, pdf, &secondary, 0xffde69, false);
+                    ui::tint(
+                        &mut buf,
+                        w,
+                        x,
+                        origin,
+                        s,
+                        pdf,
+                        &marks,
+                        if selection.is_empty() {
+                            0xff9200
                         } else {
-                            part.fill(0xff303030)
+                            0x53bfff
+                        },
+                        false,
+                    );
+                    if sepia_mode {
+                        commands::sepia(&mut buf);
+                    }
+                    show(
+                        buf.as_ptr().add(((top - start) * w) as usize),
+                        w,
+                        height,
+                        (ww - w) / 2,
+                        (wh - h) / 2 + top,
+                        (clear && top == 0) as i32,
+                        0,
+                        core::ptr::null(),
+                    );
+                    top += height;
+                }
+                // Vec::reserve_exact in the other drawing path assumes length zero.
+                buf.clear();
+                if !ok {
+                    last = None;
+                    loaded = -1;
+                    if !recover(pdf, path, &mut n, previous, total) {
+                        break;
+                    }
+                    continue;
+                }
+                #[cfg(target_env = "gnu")]
+                libc::malloc_trim(0);
+            } else {
+                let needed = w as usize * rows as usize;
+                // Reserve a private buffer only if XShm is unavailable.
+                let mut ptr = pixels(w, rows, core::ptr::null_mut());
+                if ptr.is_null() {
+                    buf.reserve_exact(needed);
+                    ptr = buf.as_mut_ptr();
+                }
+                ptr.write_bytes(255, needed);
+                let out = std::slice::from_raw_parts_mut(ptr, needed);
+                let first = (ph - y - row).min(rows).max(0) as usize * w as usize;
+                let (page, tail) = out.split_at_mut(first);
+                let tk = (n, pdf.turn, s.to_bits(), w, x, y + row, page.len());
+                let mut ok = true;
+                if !page.is_empty() {
+                    if let Some(v) = tiles.get(&tk) {
+                        page.copy_from_slice(&v)
+                    } else {
+                        ok = pdf.paint(page, w, x, y + row, s).is_some();
+                        if ok && rows <= 128 && page.len() <= 524288 {
+                            tiles.insert(tk, std::rc::Rc::new(page.to_vec()), page.len() * 4)
                         }
                     }
                 }
-                ok = pdf.load(n, &mut size);
-            }
-            if !ok {
-                ui::cancel_frame();
-                last = None;
-                loaded = -1;
-                if !recover(pdf, path, &mut n, previous, total) {
-                    break;
+                if ok {
+                    ui::overlay(page, w, x, y + row, s, pdf, notes.page(n), false, dark);
+                    ui::tint(page, w, x, y + row, s, pdf, &secondary, 0xffde69, false);
+                    ui::tint(
+                        page,
+                        w,
+                        x,
+                        y + row,
+                        s,
+                        pdf,
+                        &marks,
+                        if selection.is_empty() {
+                            0xff9200
+                        } else {
+                            0x53bfff
+                        },
+                        false,
+                    );
                 }
-                continue;
-            }
-            if sepia_mode {
-                commands::sepia(out)
-            }
-            show(
-                ptr,
-                w,
-                h,
-                (ww - w) / 2,
-                (wh - h) / 2,
-                clear as i32,
-                shift,
-                core::ptr::null(),
-            );
-            if buf.capacity() > 65536 {
-                buf = Vec::new();
-            }
-            // Return free heap pages after large redraws, never on the input polling path.
-            #[cfg(target_env = "gnu")]
-            if needed >= 128 * 1024 {
-                libc::malloc_trim(0);
+                if ok && !tail.is_empty() {
+                    tail.fill(0xff24292e);
+                    let mut dim = [0.; 2];
+                    if pdf.load(n + 1, &mut dim) && valid_size(dim) {
+                        let offset = (y + row - ph - 8).max(0);
+                        let start = ((8 - (y + row - ph).max(0)).max(0) as usize * w as usize)
+                            .min(tail.len());
+                        let end = (start
+                            + ((dim[1] * s).ceil() as usize).saturating_sub(offset as usize)
+                                * w as usize)
+                            .min(tail.len());
+                        if end > start {
+                            let part = &mut tail[start..end];
+                            part.fill(u32::MAX);
+                            if pdf.paint(part, w, x, offset, s).is_some() {
+                                ui::overlay(
+                                    part,
+                                    w,
+                                    x,
+                                    offset,
+                                    s,
+                                    pdf,
+                                    notes.page(n + 1),
+                                    false,
+                                    dark,
+                                );
+                                let (active, other) = search.marks(pdf, n + 1);
+                                ui::overlay(part, w, x, offset, s, pdf, &other, false, false);
+                                ui::overlay(part, w, x, offset, s, pdf, &active, false, false);
+                                ui::overlay(
+                                    part,
+                                    w,
+                                    x,
+                                    offset,
+                                    s,
+                                    pdf,
+                                    &extra_selection,
+                                    true,
+                                    false,
+                                )
+                            } else {
+                                part.fill(0xff303030)
+                            }
+                        }
+                    }
+                    ok = pdf.load(n, &mut size);
+                }
+                if !ok {
+                    ui::cancel_frame();
+                    last = None;
+                    loaded = -1;
+                    if !recover(pdf, path, &mut n, previous, total) {
+                        break;
+                    }
+                    continue;
+                }
+                if sepia_mode {
+                    commands::sepia(out)
+                }
+                show(
+                    ptr,
+                    w,
+                    h,
+                    (ww - w) / 2,
+                    (wh - h) / 2,
+                    clear as i32,
+                    shift,
+                    core::ptr::null(),
+                );
+                if buf.capacity() > 65536 {
+                    buf = Vec::new();
+                }
+                // Return free heap pages after large redraws, never on the input polling path.
+                #[cfg(target_env = "gnu")]
+                if needed >= 128 * 1024 {
+                    libc::malloc_trim(0);
+                }
             }
         }
         previous = n;
