@@ -1,0 +1,22 @@
+#!/bin/sh
+# Instale em ~/.local/bin com chmod +x. Requer mupdf-tools, tesseract-ocr e idiomas por/eng.
+set -eu
+root="$HOME/.local/lib/nitro-extras/usr"
+export PATH="$root/bin:$HOME/.local/bin:$PATH"
+if [ -d "$root/lib" ]; then
+ export LD_LIBRARY_PATH="$root/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ export TESSDATA_PREFIX="$root/share/tesseract-ocr/5/tessdata"
+fi
+if [ "$#" -eq 0 ]; then
+ set -- "$(kdialog --getopenfilename "$HOME" 'Documentos (*.pdf *.epub *.cbz *.xps *.oxps *.PDF *.EPUB *.CBZ *.XPS)')"
+ [ -n "$1" ] || exit 0
+fi
+case "$1" in
+ *.[eE][pP][uU][bB]|*.[cC][bB][zZ]|*.[xX][pP][sS]|*.[oO][xX][pP][sS])
+   file=$(realpath -- "$1")
+   tmp=$(mktemp -d)
+   trap 'rm -rf -- "$tmp"' EXIT
+   mutool convert -o "$tmp/leitura.pdf" "$file" || { kdialog --error "Não foi possível converter o documento."; exit 1; }
+   nitropdf "$tmp/leitura.pdf" ;;
+ *) exec nitropdf "$@" ;;
+esac
