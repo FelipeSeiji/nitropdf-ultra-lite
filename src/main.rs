@@ -128,4 +128,5 @@ unsafe fn entry() {
     }
 }
 mod app;
+mod idle;
 use app::valid_size;

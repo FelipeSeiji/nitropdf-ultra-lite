@@ -71,7 +71,7 @@ pub(super) unsafe fn run(
     let mut region = 0;
     let mut presenting = None;
     let mut bar = false;
-    let mut tiles: cache::Cache<_, Vec<u32>> = cache::Cache::new(768 << 10);
+    let mut tiles: cache::Cache<_, Vec<u32>> = cache::Cache::new(384 << 10);
 
     loop {
         if manual_reload || (reload && check.elapsed().as_millis() >= 750) {
@@ -106,7 +106,7 @@ pub(super) unsafe fn run(
                         progress.clear();
                         back.clear();
                         forward.clear();
-                        tiles = cache::Cache::new(768 << 10);
+                        tiles = cache::Cache::new(384 << 10);
                         marks.clear();
                         secondary.clear();
                         extra_selection.clear();
@@ -284,6 +284,9 @@ pub(super) unsafe fn run(
                     if grid { 3 } else { 2 },
                     if grid { 3 } else { 1 },
                 );
+                drop(frame);
+                #[cfg(target_env = "gnu")]
+                libc::malloc_trim(0);
                 board_dirty = false;
                 last = None;
                 last_caption.clear();
@@ -310,6 +313,20 @@ pub(super) unsafe fn run(
                 && ready(if reload { 500 } else { -1 }) == 0
             {
                 continue;
+            }
+            if !reload
+                && ocr.is_none()
+                && !search.busy()
+                && !thumbs.busy()
+                && crate::platform::idle_timeout()
+            {
+                pdf.release_adjacent();
+                pdf.pdf.trim_caches();
+                tiles.clear();
+                buf = Vec::new();
+                search.trim_layouts();
+                thumbs = Default::default();
+                crate::idle::trim();
             }
             let k = event(&mut ww, &mut wh);
             let step = if grid { 9 } else { 2 };
@@ -369,6 +386,8 @@ pub(super) unsafe fn run(
             board_dirty = true;
             continue;
         }
+        // Leaving the contact sheet releases its rendered pages and pending job.
+        thumbs = Default::default();
         let viewport = (wh - 4).max(1);
         let s = if width {
             ww as f32 / size[0]
@@ -531,8 +550,13 @@ pub(super) unsafe fn run(
                 shift,
                 core::ptr::null(),
             );
-            if buf.capacity() > w as usize * 128 {
+            if buf.capacity() > 65536 {
                 buf = Vec::new();
+            }
+            // Return free heap pages after large redraws, never on the input polling path.
+            #[cfg(target_env = "gnu")]
+            if needed >= 128 * 1024 {
+                libc::malloc_trim(0);
             }
         }
         previous = n;
@@ -598,6 +622,20 @@ pub(super) unsafe fn run(
         last = Some((key, y, ww, wh));
         if (ocr.is_some() || search.busy() || reload) && ready(if reload { 500 } else { -1 }) == 0 {
             continue;
+        }
+        if !reload
+            && ocr.is_none()
+            && !search.busy()
+            && !thumbs.busy()
+            && crate::platform::idle_timeout()
+        {
+            pdf.release_adjacent();
+            pdf.pdf.trim_caches();
+            tiles.clear();
+            buf = Vec::new();
+            search.trim_layouts();
+            thumbs = Default::default();
+            crate::idle::trim();
         }
         let mut k = event(&mut ww, &mut wh);
         if k == 400002 {
@@ -973,7 +1011,7 @@ pub(super) unsafe fn run(
             }
             65471 => {
                 pdf.edit();
-                tiles = cache::Cache::new(768 << 10);
+                tiles = cache::Cache::new(384 << 10);
                 thumbs = Default::default();
                 last = None;
             }

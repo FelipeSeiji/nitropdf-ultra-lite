@@ -1,35 +1,34 @@
-# NitroPDF Ultra Lite 2.4.0
+# NitroPDF Ultra Lite 2.4.3
 
-Leitor de PDF em Rust para Linux x86-64. Abre páginas sob demanda e permite pesquisar, marcar, preencher formulários e exportar cópias. O pacote inclui o executável e o código-fonte.
+Leitor de PDF em Rust para Linux x86-64. Abre páginas sob demanda e permite pesquisar, marcar, preencher formulários e exportar cópias.
 
 [Versões publicadas](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases) · [Licença AGPL](LICENSE)
 
-## Versão 2.4.0
+## Versão 2.4.3
+
+Após dois segundos sem entrada, a janela libera dados temporários de renderização, miniaturas, páginas adjacentes e layouts de pesquisa. Mantém o documento, as alterações, o histórico de desfazer, as marcações, os resultados de OCR e a imagem visível. As fontes são preparadas novamente quando necessário. O leitor espera os trabalhos em segundo plano terminarem e não faz essa limpeza durante a recarga automática.
+
+No Linux, o leitor pede ao kernel que recupere páginas de código e dados somente de leitura do próprio executável. Também descarta mapeamentos residentes de trechos imutáveis de algumas bibliotecas no processo. As mesmas páginas podem permanecer na RAM quando usadas por outros programas ou no cache de arquivos. O comportamento depende do kernel, da instalação e do número de janelas. Ao retomar, o sistema pode reler páginas do disco. O consumo aumenta novamente durante o uso.
+
+Para imagens JPEG baseline JFIF grandes, opacas e sem interpolação, o leitor pode desenhar os blocos diretamente na página com tjpgd-rs. A reprodução de cores e a amostragem podem variar em relação à 2.4.1. O decodificador geral continua disponível para outros formatos e efeitos. Para ampliar o cache JPEG, execute `NITRO_CACHE_MB=8 ./nitropdf arquivo.pdf`. A grade de miniaturas pode precisar ser redesenhada ao expor a janela.
+
+## Integração
 
 O código do leitor é escrito em Rust. A integração com o sistema está em `src/platform/`. O projeto não compila arquivos C. As declarações Rust com `extern "C"` usam a convenção de chamada das bibliotecas nativas do Linux. X11, Xext e FreeType são carregadas ao iniciar. SDL2, libtiff e OpenJPEG são carregadas sob demanda. O leitor ainda precisa dessas bibliotecas para as respectivas funções.
 
 A leitura de JPEG e a exportação de PNG e JPEG usam bibliotecas Rust. Pode haver pequenas diferenças de cor, de amostragem em níveis intermediários de zoom e de compressão em relação à versão 2.3.0. Parte da implementação de JPEG se baseia no trabalho do Independent JPEG Group.
 
-## Novidades desde a versão 1.8.0
+## Compilar e abrir
 
-- A pesquisa reaproveita texto já extraído e atualiza a contagem enquanto você digita. Cancelar o diálogo de pesquisa preserva a seleção.
-- Duas janelas podem salvar marcadores no mesmo PDF. É possível desfazer, refazer e transferir notas.
-- O OCR funciona em segundo plano na página inteira, numa região ou num intervalo. As miniaturas também são processadas em segundo plano.
-- O menu do botão direito reúne os comandos de leitura e exportação. Há histórico de páginas, documentos recentes, zoom por região, apresentação e sépia.
-- O motor gráfico ganhou suporte a mais imagens e gradientes. A janela pode usar Wayland diretamente via SDL2.
-
-## Primeiros passos
-
-No Debian 13, use o pacote 2.4.0 e o arquivo de verificação na mesma pasta. Se baixou os fontes pelo GitHub, instale as dependências abaixo e siga a seção de compilação. O leitor não altera o aplicativo padrão do sistema.
+Na raiz do repositório, use Rust estável com Cargo e um linker para Linux x86-64. As declarações das bibliotecas nativas já estão em `src/platform/`. No Debian 13, instale as dependências e compile o leitor.
 
 ```sh
 sudo apt install libx11-6 libxext6 libfreetype6 libtiff6 libopenjp2-7 libsdl2-2.0-0 kdialog fonts-urw-base35 fonts-dejavu-core
-sha256sum -c NitroPDF-2.4.0-linux-x86_64.tar.gz.sha256
-tar -xzf NitroPDF-2.4.0-linux-x86_64.tar.gz
-cd nitropdf-ultra-lite
-sha256sum -c SHA256SUMS
+sh build.sh
 ./nitropdf
 ```
+
+O script executa `cargo build --release --locked` e copia o executável para a raiz. Ele não altera o leitor padrão.
 
 Use `./nitropdf arquivo.pdf` para abrir um arquivo e `./nitropdf -r 192 arquivo.pdf` para escolher a resolução inicial. Se o índice não abrir sob demanda, experimente `./nitropdf --compat arquivo.pdf`. Esse modo carrega o documento inteiro. As buscas compartilham o documento em memória.
 
@@ -128,16 +127,4 @@ A cobertura de PDF continua parcial. Gradientes compostos, texto com transforma�
 
 ## Desempenho
 
-O modo sob demanda compartilha o cache de JPEG entre páginas, reutiliza fontes, glifos e operações preparadas, mantém uma página adjacente elegível na transição e atualiza as faixas expostas. A rotação usa blocos de 32 pixels. A descompressão Flate pode continuar da linha anterior em fluxos simples residentes de até 512 KiB. O cache de JPEG aceita `NITRO_CACHE_MB=0`, `4`, `8` ou `16` com padrão de 8 MiB. Os caches de fontes e de texto têm orçamentos separados. Esses valores não limitam a memória total do processo. A pesquisa mantém até 8 MiB de layouts e 4.096 páginas. As miniaturas e a visão dupla compartilham um cache de 12 MiB. A rolagem reaproveita faixas recentes de até 128 linhas dentro de 768 KiB.
-
-## Compilação
-
-Use Rust estável com Cargo e um linker Linux x86-64. A versão 2.4.0 foi compilada com Rust 1.101.0 no Debian 13. As declarações de FreeType, SDL2, OpenJPEG e libtiff foram geradas com rust-bindgen 0.71.1 para essa plataforma e estão incluídas. A compilação dispensa os cabeçalhos e o bindgen. O script `build.sh` executa `cargo build --release --locked` e copia o executável para a raiz.
-
-A entrada fica em `src/main.rs` e a interação principal em `src/app.rs`. Leitura, renderização, busca, anotações e interface ficam em subpastas de `src/`.
-
-```sh
-sh build.sh
-```
-
-O manifesto SHA256SUMS corresponde ao binário distribuído. Uma recompilação local pode produzir outro hash.
+O modo sob demanda compartilha o cache de JPEG entre páginas, reutiliza fontes, glifos e operações preparadas, mantém uma página adjacente elegível na transição e atualiza as faixas expostas. A rotação de 90° ou 270° reutiliza a imagem e precisa de um bit auxiliar por pixel. A descompressão Flate pode continuar da linha anterior em fluxos simples residentes de até 512 KiB. O cache de JPEG aceita `NITRO_CACHE_MB=0`, `4`, `8` ou `16` com padrão de 512 KiB quando a variável está ausente. Os caches de fontes e de texto têm orçamentos separados. Esses valores não limitam a memória total do processo. A pesquisa mantém até 8 MiB de layouts e 4.096 páginas. As miniaturas e a visão dupla compartilham um cache de 512 KiB. A rolagem reaproveita faixas recentes de até 128 linhas dentro de 384 KiB.

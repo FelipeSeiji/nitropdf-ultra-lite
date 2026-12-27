@@ -160,6 +160,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -347,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "nitropdf"
-version = "2.4.0"
+version = "2.4.3"
 dependencies = [
  "bytemuck",
  "encoding_rs",
@@ -359,6 +365,7 @@ dependencies = [
  "lopdf",
  "png",
  "tiny-skia",
+ "tjpgd-rs",
  "ttf-parser",
  "unicode-normalization",
  "x11",
@@ -534,6 +541,16 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
+name = "tjpgd-rs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c720c3a3ee958169055ecd53b65276bcb8bf73b8be9432675a52d3ccdc1cc85"
+dependencies = [
+ "bytemuck",
+ "embedded-io",
+]
 
 [[package]]
 name = "ttf-parser"

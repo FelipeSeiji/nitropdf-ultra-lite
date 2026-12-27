@@ -13,6 +13,13 @@ impl<K: Eq, V> Cache<K, V> {
             items: VecDeque::new(),
         }
     }
+    pub fn clear(&mut self) {
+        self.items = VecDeque::new();
+        self.used = 0;
+    }
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
     pub fn get(&mut self, key: &K) -> Option<Rc<V>> {
         let i = self.items.iter().position(|v| &v.0 == key)?;
         let item = self.items.remove(i)?;
@@ -36,11 +43,12 @@ impl<K: Eq, V> Cache<K, V> {
 }
 pub type Images = std::cell::RefCell<Cache<(lopdf::ObjectId, usize, usize), Vec<u8>>>;
 pub fn images() -> Images {
-    let mb = match std::env::var("NITRO_CACHE_MB").as_deref() {
+    let bytes = match std::env::var("NITRO_CACHE_MB").as_deref() {
         Ok("0") => 0,
-        Ok("4") => 4,
-        Ok("16") => 16,
-        _ => 8,
+        Ok("4") => 4 << 20,
+        Ok("8") => 8 << 20,
+        Ok("16") => 16 << 20,
+        _ => 512 << 10,
     };
-    Cache::new(mb << 20).into()
+    Cache::new(bytes).into()
 }

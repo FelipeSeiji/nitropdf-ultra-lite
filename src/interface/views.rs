@@ -33,7 +33,7 @@ impl Boards {
         }
         let c = self
             .cache
-            .get_or_insert_with(|| crate::cache::Cache::new(12 << 20));
+            .get_or_insert_with(|| crate::cache::Cache::new(512 << 10));
         if self.key != Some(k) {
             self.job = None;
             self.key = Some(k);
@@ -52,7 +52,13 @@ impl Boards {
                 Ok(Some(v)) => {
                     self.job = None;
                     let v = std::rc::Rc::new(v);
-                    c.insert(k, v.clone(), v.len() * 4);
+                    // Avoid keeping a second full window after presenting a large board.
+                    // Reset the key so Expose requests schedule a fresh frame.
+                    if v.len() * 4 > c.limit() {
+                        self.key = None;
+                    } else {
+                        c.insert(k, v.clone(), v.len() * 4);
+                    }
                     return Some(v);
                 }
                 Ok(None) => return None,

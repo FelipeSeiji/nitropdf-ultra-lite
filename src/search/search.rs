@@ -61,6 +61,15 @@ impl Drop for Search {
     }
 }
 impl Search {
+    pub fn trim_layouts(&mut self) {
+        // Counts, term, active match and OCR results outlive the layout cache.
+        if self.busy() {
+            return;
+        }
+        self.cache.clear();
+        self.used = 0;
+        self.order = Default::default();
+    }
     pub fn busy(&self) -> bool {
         self.rx.is_some()
     }

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#[path = "blocks.rs"]
+mod blocks;
 #[path = "gradient.rs"]
 mod gradient;
 #[path = "raster.rs"]
@@ -174,7 +176,7 @@ pub struct Pdf {
     flate: Rc<RefCell<Option<Flate>>>,
     pub left: f32,
     ops: Vec<crate::expand::Command>,
-    fonts: Map<Vec<u8>, Rc<Font>>,
+    fonts: std::cell::OnceCell<Map<Vec<u8>, Rc<Font>>>,
 }
 struct Flate {
     id: Id,
@@ -472,6 +474,14 @@ impl Canvas<'_> {
         let filter = get(doc, d, b"Filter")
             .map(|o| o.as_name().unwrap_or(b"?"))
             .unwrap_or(b"");
+        let smooth = std::env::var("NITRO_INTERPOLATE").map_or_else(
+            |_| {
+                get(doc, d, b"Interpolate")
+                    .and_then(|v| v.as_bool().ok())
+                    .unwrap_or(false)
+            },
+            |v| v == "1",
+        );
         let mut state = flate.borrow_mut();
         let mut resume = None;
         if filter == b"FlateDecode"
@@ -521,27 +531,34 @@ impl Canvas<'_> {
                 cached = if let Some(v) = hit {
                     v
                 } else {
-                    use crate::platform::fast_jpeg;
+                    use crate::platform::decode_jpeg;
                     let mut data = Vec::new();
                     input.take((128 << 20) + 1).read_to_end(&mut data).ok()?;
                     if data.len() > 128 << 20 {
                         return None;
                     }
-                    let mut pixels = vec![0u8; iw * ih * channels];
-                    if unsafe {
-                        fast_jpeg(
-                            data.as_ptr(),
-                            data.len(),
-                            pixels.as_mut_ptr(),
-                            ow as u32,
-                            oh as u32,
-                            channels as u32,
-                            factor as u32,
+                    if channels == 3
+                        && !stencil
+                        && !smooth
+                        && !d.has(b"SMask")
+                        && !d.has(b"DecodeParms")
+                        && coverage.is_none()
+                        && opacity == 1.0
+                        && iw * ih * channels > cache.borrow().limit()
+                        && ow * oh > 262144
+                        && blocks::paint(
+                            &data,
+                            [ow, oh],
+                            [iw, ih],
+                            self.out,
+                            self.w,
+                            [x, y, dw, dh],
                         )
-                    } == 0
                     {
-                        return None;
+                        return Some(());
                     }
+                    let pixels =
+                        decode_jpeg(&data, ow as u32, oh as u32, channels as u32, factor as u32)?;
                     let v = Rc::new(pixels);
                     if let Some(k) = key {
                         cache.borrow_mut().insert(k, v.clone(), v.capacity());
@@ -571,14 +588,6 @@ impl Canvas<'_> {
         };
         let mut row = vec![0; iw * channels];
         let mut read = 0;
-        let smooth = std::env::var("NITRO_INTERPOLATE").map_or_else(
-            |_| {
-                get(doc, d, b"Interpolate")
-                    .and_then(|v| v.as_bool().ok())
-                    .unwrap_or(false)
-            },
-            |v| v == "1",
-        );
         let cols: Vec<_> = (0..self.w)
             .filter_map(|i| {
                 let k = ((i as f32 + 0.5 - x) / (a * self.s) * iw as f32).floor();
@@ -709,7 +718,7 @@ impl Pdf {
             flate: Default::default(),
             left: 0.,
             resources: Dict::new(),
-            fonts: Map::new(),
+            fonts: Default::default(),
             ops: Vec::new(),
         })
     }
@@ -717,6 +726,14 @@ impl Pdf {
         self.jpeg = p.jpeg.clone();
         self.faces = p.faces.clone();
         self.flate = p.flate.clone();
+    }
+    pub fn trim_caches(&mut self) {
+        self.jpeg.borrow_mut().clear();
+        self.faces.borrow_mut().clear();
+        self.flate.borrow_mut().take();
+        // Keep the page commands and original font streams. FreeType faces,
+        // expanded font bytes and glyphs can be rebuilt together on demand.
+        self.fonts.take();
     }
     pub fn cacheable(&self) -> bool {
         self.ops.len() < 50000
@@ -750,7 +767,7 @@ impl Pdf {
             self.ops.shrink_to(1024);
         }
         self.resources = Dict::new();
-        self.fonts.clear();
+        self.fonts.take();
         let raw = Content::decode(&doc.get_page_content(id).ok()?).ok()?;
         let empty = Dict::new();
         let root = inherited(doc, id, b"Resources")
@@ -820,6 +837,15 @@ impl Pdf {
             }
         }
 
+        self.page_fonts()?;
+        Some(())
+    }
+    fn page_fonts(&self) -> Option<&Map<Vec<u8>, Rc<Font>>> {
+        if let Some(fonts) = self.fonts.get() {
+            return Some(fonts);
+        }
+        let doc = &self.doc;
+        let mut loaded = Map::new();
         if let Some(fonts) = get(doc, &self.resources, b"Font").and_then(|o| o.as_dict().ok()) {
             for (name, f) in fonts.iter() {
                 let d = doc.dereference(f).ok()?.1.as_dict().ok()?;
@@ -847,10 +873,10 @@ impl Pdf {
                     }
                     v
                 };
-                self.fonts.insert(name.clone(), font);
+                loaded.insert(name.clone(), font);
             }
         }
-        Some(())
+        Some(self.fonts.get_or_init(|| loaded))
     }
     fn opacity(&self, key: &[u8]) -> Option<[Option<f64>; 2]> {
         let doc = &self.doc;
@@ -1110,7 +1136,7 @@ impl Pdf {
                         g.tx = g.lx;
                         g.ty = g.ly;
                     }
-                    let font = self.fonts.get(g.font)?;
+                    let font = self.page_fonts()?.get(g.font)?;
                     let items = if code == "TJ" {
                         args.first()?.as_array().ok()?
                     } else {

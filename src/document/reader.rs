@@ -28,7 +28,6 @@ pub struct Reader {
     pub dirty: bool,
     pub rotation: i32,
     pub turn: i32,
-    scratch: std::cell::RefCell<Vec<u32>>,
     pub dim: [f32; 2],
 }
 impl std::ops::Deref for Reader {
@@ -236,7 +235,6 @@ impl Reader {
             dirty: false,
             rotation: 0,
             turn: 0,
-            scratch: Default::default(),
             dim: [0.; 2],
         }
     }
@@ -365,22 +363,9 @@ impl Reader {
             out.reverse();
             return Some(());
         }
-        let mut buf = self.scratch.borrow_mut();
-        buf.resize(out.len(), u32::MAX);
-        buf.fill(u32::MAX);
-        self.raw(&mut buf, rw, u, v, s)?;
-        for by in (0..h).step_by(32) {
-            for bx in (0..w).step_by(32) {
-                for j in by..(by + 32).min(h) {
-                    for i in bx..(bx + 32).min(w) {
-                        out[(j * w + i) as usize] = buf[match self.rotation {
-                            90 => (w - 1 - i) * h + j,
-                            _ => i * h + h - 1 - j,
-                        } as usize];
-                    }
-                }
-            }
-        }
+        out.fill(u32::MAX);
+        self.raw(out, rw, u, v, s)?;
+        rotate_in_place(out, w as usize, h as usize, self.rotation == 90);
         Some(())
     }
     fn change(&mut self, f: Widget, value: &str) -> Option<()> {
@@ -546,6 +531,35 @@ impl Reader {
                     }
                 }
             }
+        }
+    }
+}
+
+// Follow each permutation cycle once. Only one bit per pixel is needed,
+// even when the source and destination rectangles have different strides.
+fn rotate_in_place(out: &mut [u32], w: usize, h: usize, clockwise: bool) {
+    debug_assert_eq!(out.len(), w * h);
+    let mut visited = vec![0u64; out.len().div_ceil(64)];
+    for start in 0..out.len() {
+        if visited[start / 64] & (1 << (start % 64)) != 0 {
+            continue;
+        }
+        let saved = out[start];
+        let mut current = start;
+        loop {
+            visited[current / 64] |= 1 << (current % 64);
+            let (i, j) = (current % w, current / w);
+            let next = if clockwise {
+                (w - 1 - i) * h + j
+            } else {
+                i * h + h - 1 - j
+            };
+            if next == start {
+                out[current] = saved;
+                break;
+            }
+            out[current] = out[next];
+            current = next;
         }
     }
 }

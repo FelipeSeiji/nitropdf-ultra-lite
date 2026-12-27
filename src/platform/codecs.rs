@@ -36,52 +36,54 @@ pub(crate) unsafe fn encode(fd: i32, rgb: *const u8, w: i32, h: i32, jpg: i32) -
         (writer.write_image_data(bytes).is_ok() && writer.finish().is_ok()) as i32
     }
 }
-pub(crate) unsafe fn fast_jpeg(
-    src: *const u8,
-    len: usize,
-    dst: *mut u8,
-    w: u32,
-    h: u32,
-    c: u32,
-    f: u32,
-) -> i32 {
+/// Return the decoder's own allocation. The caller needs one RGB or grayscale raster.
+pub(crate) fn decode_jpeg(src: &[u8], w: u32, h: u32, c: u32, f: u32) -> Option<Vec<u8>> {
     if !(1..=8).contains(&f) || !matches!(c, 1 | 3) || w == 0 || h == 0 || w > 65535 || h > 65535 {
-        return 0;
+        return None;
     }
-    let mut dec = jpeg_decoder::Decoder::new(slice::from_raw_parts(src, len));
+    let mut dec = jpeg_decoder::Decoder::new(src);
     dec.set_max_decoding_buffer_size(256 << 20);
-    if dec.read_info().is_err() {
-        return 0;
-    }
-    let Some(info) = dec.info() else { return 0 };
+    dec.read_info().ok()?;
+    let info = dec.info()?;
     if info.width as u32 != w
         || info.height as u32 != h
         || info.pixel_format.pixel_bytes() != c as usize
     {
-        return 0;
+        return None;
     }
     let (tw, th) = ((w * f).div_ceil(8) as usize, (h * f).div_ceil(8) as usize);
-    let Ok((a, b)) = dec.scale(tw as _, th as _) else {
-        return 0;
-    };
+    let (a, b) = dec.scale(tw as _, th as _).ok()?;
     let (a, b, c) = (a as usize, b as usize, c as usize);
-    let Ok(data) = dec.decode() else { return 0 };
-    if data.len() != a * b * c || a * b == 0 {
-        return 0;
+    let mut data = dec.decode().ok()?;
+    drop(dec);
+    if data.len() != a * b * c || a * b == 0 || tw * th * c > 128 << 20 {
+        return None;
     }
-    let out = slice::from_raw_parts_mut(dst, tw * th * c);
     if (tw, th) == (a, b) {
-        out.copy_from_slice(&data)
-    } else {
-        // The Rust decoder offers 1/8, 1/4, 1/2 and full size. Map intermediate zoom levels to the requested raster.
-        for (y, row) in out.chunks_exact_mut(tw * c).enumerate() {
-            for (x, p) in row.chunks_exact_mut(c).enumerate() {
+        return Some(data);
+    }
+    // When both axes shrink, every source pixel lies at or beyond its destination.
+    // Forward compaction therefore cannot overwrite an unread sample.
+    if a >= tw && b >= th {
+        for y in 0..th {
+            for x in 0..tw {
                 let k = ((y * b / th) * a + x * a / tw) * c;
-                p.copy_from_slice(&data[k..k + c])
+                data.copy_within(k..k + c, (y * tw + x) * c);
             }
         }
+        data.truncate(tw * th * c);
+        data.shrink_to_fit();
+        return Some(data);
     }
-    1
+    // Rounding on narrow images can leave an axis smaller than requested.
+    let mut out = vec![0; tw * th * c];
+    for (y, row) in out.chunks_exact_mut(tw * c).enumerate() {
+        for (x, p) in row.chunks_exact_mut(c).enumerate() {
+            let k = ((y * b / th) * a + x * a / tw) * c;
+            p.copy_from_slice(&data[k..k + c])
+        }
+    }
+    Some(out)
 }
 fn ram() -> Option<File> {
     unsafe {

@@ -244,6 +244,23 @@ pub(crate) unsafe fn caption(t: *const i8) {
 pub(crate) unsafe fn ready(ms: i32) -> i32 {
     screen(|s| s.ready(ms))
 }
+// Wait at most once per idle interval, retaining any input for event().
+pub(crate) unsafe fn idle_timeout() -> bool {
+    screen(|s| {
+        if s.way.is_some() {
+            return s.ready(2000) == 0;
+        }
+        if XPending(s.d) != 0 {
+            return false;
+        }
+        let mut fd = libc::pollfd {
+            fd: XConnectionNumber(s.d),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        libc::poll(&mut fd, 1, 2000) == 0
+    })
+}
 pub(crate) unsafe fn event(w: *mut i32, h: *mut i32) -> i32 {
     screen(|s| {
         if s.way.is_some() {
