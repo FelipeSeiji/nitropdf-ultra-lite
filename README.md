@@ -1,5 +1,10 @@
 # NitroPDF Ultra Lite 2.4.3
 
+## Seletor local
+
+Ao abrir sem argumentos, nitropdf-plus usa o seletor X11 nitro-dialog instalado em ~/.local/bin. O código e as instruções estão no [NitroArch](https://github.com/FelipeSeiji/nitroarch-ultra-lite/blob/main/dialog.c). O KDialog continua disponível se o seletor não estiver instalado e também é usado por outros diálogos do leitor.
+
+
 ## Complemento opcional
 
 Requer o NitroPDF em `~/.local/bin`, KDialog e `mupdf-tools`. Para EPUB, XPS, OXPS e CBZ, o `mutool` cria um PDF temporário para leitura. Para conservar edições, use F3 para gravar em outro local. Não altera o documento original. PDFs abrem diretamente. Para reconhecimento de texto instale tesseract-ocr, tesseract-ocr-por e tesseract-ocr-eng. Use a tecla O no leitor.
