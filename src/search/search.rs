@@ -325,9 +325,7 @@ pub fn wake() {
 pub struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        extern "C" {
-            fn finish_fonts();
-        }
+        use crate::platform::finish_fonts;
         unsafe { finish_fonts() }
         wake();
     }

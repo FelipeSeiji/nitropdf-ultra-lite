@@ -6,24 +6,12 @@ mod raster;
 use crate::cache::Cache;
 use lopdf::{content::Content, Dictionary as Dict, Document as Doc, Object as O, ObjectId as Id};
 use std::{cell::RefCell, rc::Rc};
-use std::{
-    collections::HashMap as Map,
-    ffi::{c_void, CString},
-    io::Read,
+use std::{collections::HashMap as Map, ffi::CString, io::Read};
+
+use crate::platform::{
+    ft::{FT_Done_Face, FT_Face as Face},
+    glyph, newface,
 };
-type Face = *mut c_void;
-extern "C" {
-    fn newface(p: *const u8, len: i64) -> Face;
-    fn FT_Done_Face(f: Face) -> i32;
-    fn glyph(
-        f: Face,
-        code: i32,
-        name: *const i8,
-        size: i32,
-        m: *mut i32,
-        data: *mut *const u8,
-    ) -> i32;
-}
 fn num(o: &O) -> Option<f32> {
     o.as_float().ok().filter(|v| v.is_finite())
 }
@@ -533,17 +521,7 @@ impl Canvas<'_> {
                 cached = if let Some(v) = hit {
                     v
                 } else {
-                    extern "C" {
-                        fn fast_jpeg(
-                            src: *const u8,
-                            len: usize,
-                            dst: *mut u8,
-                            w: u32,
-                            h: u32,
-                            channels: u32,
-                            eighths: u32,
-                        ) -> i32;
-                    }
+                    use crate::platform::fast_jpeg;
                     let mut data = Vec::new();
                     input.take((128 << 20) + 1).read_to_end(&mut data).ok()?;
                     if data.len() > 128 << 20 {

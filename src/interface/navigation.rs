@@ -6,9 +6,7 @@ pub struct Navigation {
 }
 impl Navigation {
     pub fn batch(&mut self, key: i32, limit: i32) -> i32 {
-        extern "C" {
-            fn repeat_input(key: i32, timeout: i32) -> i32;
-        }
+        use crate::platform::repeat_input;
         let now = Instant::now();
         let rapid = self
             .previous

@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
-extern "C" {
-    fn jpx(src: *const u8, len: usize, dst: *mut u8, w: u32, h: u32) -> i32;
-    fn fax(
-        src: *const u8,
-        len: usize,
-        dst: *mut u8,
-        w: u32,
-        h: u32,
-        k: i32,
-        align: i32,
-        eol: i32,
-    ) -> i32;
-}
+use crate::platform::{fax, jpx};
 fn packed(row: &[u8], x: usize, bits: usize) -> Option<usize> {
     Some((*row.get(x * bits / 8)? as usize >> (8 - bits - x * bits % 8)) & ((1 << bits) - 1))
 }

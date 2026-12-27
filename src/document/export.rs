@@ -185,9 +185,7 @@ fn image(pdf: &Reader, path: &str, jpg: bool) -> Result<()> {
         .iter()
         .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
         .collect::<Vec<_>>();
-    extern "C" {
-        fn encode(fd: i32, data: *const u8, w: i32, h: i32, jpg: i32) -> i32;
-    }
+    use crate::platform::encode;
     publish(path, |f| {
         if unsafe { encode(f.as_raw_fd(), rgb.as_ptr(), w, h, jpg as i32) } == 1 {
             Ok(())

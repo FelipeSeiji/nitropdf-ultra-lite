@@ -42,36 +42,19 @@ mod vector;
 #[path = "interface/views.rs"]
 mod views;
 use std::ffi::CString;
-extern "C" {
-    fn ask(args: *const *const i8, out: *mut u8, cap: i32) -> i32;
-    fn ceilf(x: f32) -> f32;
-    fn roundf(x: f32) -> f32;
+mod platform;
+fn ceilf(x: f32) -> f32 {
+    x.ceil()
 }
-
-extern "C" {
-    fn start(count: i32) -> i32;
-    fn pixels(w: i32, h: i32, b: *mut u32) -> *mut u32;
-    fn show(
-        buf: *const u32,
-        w: i32,
-        h: i32,
-        left: i32,
-        top: i32,
-        clear: i32,
-        shift: i32,
-        title: *const i8,
-    );
-    fn toolbar();
-    fn dropped() -> *const i8;
-    fn watch_worker(fd: i32);
-    fn event(w: *mut i32, h: *mut i32) -> i32;
-    fn finish();
-    fn ready(ms: i32) -> i32;
-    fn caption(title: *const i8);
-    fn page_labels(width: i32, height: i32, start: i32, num: i32, cols: i32, rows: i32);
-    fn progress_bar(width: i32, height: i32, page: i32, count: i32);
-
+fn roundf(x: f32) -> f32 {
+    x.round()
 }
+use platform::ask;
+
+use crate::platform::{
+    caption, dropped, event, finish, page_labels, pixels, progress_bar, ready, show, start,
+    toolbar, watch_worker,
+};
 fn dialog(args: &[&str]) -> Option<String> {
     dialog_raw(args).filter(|s| !s.is_empty())
 }

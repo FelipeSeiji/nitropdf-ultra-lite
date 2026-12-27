@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+pub(crate) use crate::platform::{cancel_frame, copy_text, fullscreen, mouse};
 use crate::{
     dialog,
     reader::Reader,
     text::{bounds, rotate, Rect},
 };
 use std::{ffi::CString, path::PathBuf};
-extern "C" {
-    pub fn fullscreen();
-    pub fn cancel_frame();
-    fn mouse(y: *mut i32) -> i32;
-    fn copy_text(s: *const i8);
-}
 pub fn pointer() -> [i32; 2] {
     let mut y = 0;
     let x = unsafe { mouse(&mut y) };

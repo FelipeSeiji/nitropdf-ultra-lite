@@ -1,10 +1,14 @@
-# NitroPDF Ultra Lite 2.3.0
+# NitroPDF Ultra Lite 2.4.0
 
 Leitor de PDF em Rust para Linux x86-64. Abre páginas sob demanda e permite pesquisar, marcar, preencher formulários e exportar cópias. O pacote inclui o executável e o código-fonte.
 
-[**Baixar NitroPDF 2.3.0 para Linux x86-64**](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/download/2.3.0/NitroPDF-2.3.0-linux-x86_64.tar.gz) · [Verificar SHA-256](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/download/2.3.0/NitroPDF-2.3.0-linux-x86_64.tar.gz.sha256) · [Notas da versão](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases/tag/2.3.0)
+[Versões publicadas](https://github.com/FelipeSeiji/nitropdf-ultra-lite/releases) · [Licença AGPL](LICENSE)
 
-[Licença AGPL](LICENSE)
+## Versão 2.4.0
+
+O código do leitor é escrito em Rust. A integração com o sistema está em `src/platform/`. O projeto não compila arquivos C. As declarações Rust com `extern "C"` usam a convenção de chamada das bibliotecas nativas do Linux. X11, Xext e FreeType são carregadas ao iniciar. SDL2, libtiff e OpenJPEG são carregadas sob demanda. O leitor ainda precisa dessas bibliotecas para as respectivas funções.
+
+A leitura de JPEG e a exportação de PNG e JPEG usam bibliotecas Rust. Pode haver pequenas diferenças de cor, de amostragem em níveis intermediários de zoom e de compressão em relação à versão 2.3.0. Parte da implementação de JPEG se baseia no trabalho do Independent JPEG Group.
 
 ## Novidades desde a versão 1.8.0
 
@@ -16,12 +20,12 @@ Leitor de PDF em Rust para Linux x86-64. Abre páginas sob demanda e permite pes
 
 ## Primeiros passos
 
-No Debian 13, coloque o pacote e o arquivo de verificação na mesma pasta e execute os comandos abaixo. O leitor não altera o aplicativo padrão do sistema.
+No Debian 13, use o pacote 2.4.0 e o arquivo de verificação na mesma pasta. Se baixou os fontes pelo GitHub, instale as dependências abaixo e siga a seção de compilação. O leitor não altera o aplicativo padrão do sistema.
 
 ```sh
-sudo apt install libx11-6 libxext6 libfreetype6 libpng16-16t64 libjpeg62-turbo libtiff6 libopenjp2-7 libsdl2-2.0-0 kdialog fonts-urw-base35 fonts-dejavu-core
-sha256sum -c NitroPDF-2.3.0-linux-x86_64.tar.gz.sha256
-tar -xzf NitroPDF-2.3.0-linux-x86_64.tar.gz
+sudo apt install libx11-6 libxext6 libfreetype6 libtiff6 libopenjp2-7 libsdl2-2.0-0 kdialog fonts-urw-base35 fonts-dejavu-core
+sha256sum -c NitroPDF-2.4.0-linux-x86_64.tar.gz.sha256
+tar -xzf NitroPDF-2.4.0-linux-x86_64.tar.gz
 cd nitropdf-ultra-lite
 sha256sum -c SHA256SUMS
 ./nitropdf
@@ -128,7 +132,7 @@ O modo sob demanda compartilha o cache de JPEG entre páginas, reutiliza fontes,
 
 ## Compilação
 
-O projeto usa Rust 1.92, Cargo, GCC, pkg-config e cabeçalhos de desenvolvimento. No Debian 13, instale também `libx11-dev libxext-dev libfreetype-dev libjpeg62-turbo-dev libpng-dev libopenjp2-7-dev libtiff-dev libsdl2-dev`.
+Use Rust estável com Cargo e um linker Linux x86-64. A versão 2.4.0 foi compilada com Rust 1.101.0 no Debian 13. As declarações de FreeType, SDL2, OpenJPEG e libtiff foram geradas com rust-bindgen 0.71.1 para essa plataforma e estão incluídas. A compilação dispensa os cabeçalhos e o bindgen. O script `build.sh` executa `cargo build --release --locked` e copia o executável para a raiz.
 
 A entrada fica em `src/main.rs` e a interação principal em `src/app.rs`. Leitura, renderização, busca, anotações e interface ficam em subpastas de `src/`.
 
