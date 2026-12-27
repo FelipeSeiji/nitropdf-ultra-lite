@@ -8,7 +8,9 @@ if [ -d "$root/lib" ]; then
  export TESSDATA_PREFIX="$root/share/tesseract-ocr/5/tessdata"
 fi
 if [ "$#" -eq 0 ]; then
- set -- "$(kdialog --getopenfilename "$HOME" 'Documentos (*.pdf *.epub *.cbz *.xps *.oxps *.PDF *.EPUB *.CBZ *.XPS)')"
+ picker=kdialog
+ if [ -x "$HOME/.local/bin/nitro-dialog" ]; then picker="$HOME/.local/bin/nitro-dialog"; fi
+ set -- "$("$picker" --getopenfilename "$HOME" 'Documentos (*.pdf *.epub *.cbz *.xps *.oxps *.PDF *.EPUB *.CBZ *.XPS)')"
  [ -n "$1" ] || exit 0
 fi
 case "$1" in
