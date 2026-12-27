@@ -1,4 +1,4 @@
-# NitroPDF Ultra Lite 2.4.3
+# NitroPDF Ultra Lite 2.4.4
 
 ## Seletor local
 
