@@ -6,7 +6,7 @@ O leitor ajusta a altura das faixas de renderização local no X11 conforme a me
 
 ## Seletor local
 
-Ao abrir sem argumentos, nitropdf-plus usa o seletor X11 nitro-dialog instalado em ~/.local/bin. O código e as instruções estão no [NitroArch](https://github.com/FelipeSeiji/nitroarch-ultra-lite/blob/main/dialog.c). O KDialog continua disponível se o seletor não estiver instalado e também é usado por outros diálogos do leitor.
+Ao abrir sem argumentos, nitropdf-plus usa o [nitro-dialog do NitroArch](https://github.com/FelipeSeiji/nitroarch-ultra-lite/blob/main/nitro-dialog) em ~/.local/bin ou chama o KDialog diretamente. Instale kdialog para os diálogos gráficos.
 
 
 ## Complemento opcional
