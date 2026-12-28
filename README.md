@@ -1,4 +1,8 @@
-# NitroPDF Ultra Lite 2.4.4
+# NitroPDF Ultra Lite 2.4.5
+
+## Renderização adaptativa em 2.4.5
+
+O leitor ajusta a altura das faixas de renderização local no X11 conforme a memória disponível e a pressão de CPU. Eventos consecutivos de exposição e tamanho são agrupados.
 
 ## Seletor local
 

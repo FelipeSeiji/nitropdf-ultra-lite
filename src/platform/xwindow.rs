@@ -489,10 +489,30 @@ impl Screen {
                     }
                 }
                 ConfigureNotify => {
-                    while XCheckTypedWindowEvent(d, self.win, ConfigureNotify, &mut e) != 0 {}
-                    *w = e.configure.width;
-                    *h = e.configure.height;
-                    return 1;
+                    // A resize invalidates the whole surface. Fold only consecutive
+                    // damage notifications into it, preserving input order.
+                    let mut dims = (e.configure.width, e.configure.height);
+                    let limit = if crate::adaptive::pressure() != 0 {
+                        512
+                    } else {
+                        192
+                    };
+                    for _ in 0..limit {
+                        if XPending(d) == 0 {
+                            break;
+                        }
+                        XPeekEvent(d, &mut e);
+                        if !matches!(e.type_, ConfigureNotify | Expose) {
+                            break;
+                        }
+                        XNextEvent(d, &mut e);
+                        if e.type_ == ConfigureNotify {
+                            dims = (e.configure.width, e.configure.height);
+                        }
+                    }
+                    let changed = (*w, *h) != dims;
+                    (*w, *h) = dims;
+                    return if changed { 1 } else { 2 };
                 }
                 GraphicsExpose if e.graphics_expose.count == 0 => return 2,
                 Expose if e.expose.count == 0 => return 2,

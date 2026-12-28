@@ -466,7 +466,17 @@ pub(super) unsafe fn run(
             let native_x = std::env::var_os("DISPLAY").is_some()
                 && std::env::var("NITRO_WAYLAND").as_deref().unwrap_or("0") == "0";
             if native_x && shift == 0 && !split && !pdf.external && rows > 128 && !bar {
-                let stripe = (24576 / w).clamp(16, 96);
+                // Amortize page traversal when CPU-bound, bound the surface on low RAM.
+                let pressure = crate::adaptive::pressure();
+                let pixels = match pressure {
+                    1 | 3 => 12288,
+                    2 => 65536,
+                    _ => 32768,
+                };
+                let stripe = (pixels / w).clamp(8, 128);
+                if pressure & 1 != 0 && buf.capacity() > 2 * (stripe + 6) as usize * w as usize {
+                    buf = Vec::new();
+                }
                 let mut top = 0;
                 let mut ok = true;
                 while top < rows {
